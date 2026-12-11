@@ -963,8 +963,9 @@ and is left to it.
 
 ## Amendment — 2026-12-11 — the browser spike (#255)
 
-*Proposed. The facts below are measured; R1 and R2 at the end need the
-maintainer's ruling before S4 (#256) is built on them. Evidence and a
+*Accepted 2026-12-11: the maintainer ruled R1 (own pipe transport) and
+R2 (c) (both layers), recorded on #255. Q3 (SWITCH edu-ID) waits on a human
+run of the probe's `sso` mode. The facts below are measured. Evidence and a
 re-runnable probe: `spikes/255-browser-probe/`. Chromium 154.0.8037.97,
 headless and headed (Xvfb), from vm-dev, 2026-12-11.*
 
@@ -1063,9 +1064,9 @@ resolution moves to the proxy. Neither mechanism stops a DNS-rebinding
 publisher host from resolving into RFC 1918; Chrome's Private Network
 Access is the only guard there.
 
-### Rulings needed
+### Rulings (decided 2026-12-11)
 
-- **R1 — transport.** Proposed: our own pipe transport over
+- **R1 — transport. Decided: own pipe transport.** As proposed: our own pipe transport over
   `chromiumoxide_cdp` types, in place of the `chromiumoxide` crate. "Written
   in Rust with `chromiumoxide`" then means its protocol types, not its
   browser handler. `get_cookies` is linted out by disallowing the cookie
@@ -1079,9 +1080,11 @@ Access is the only guard there.
   PDFs from the tab that shows them). Cookies never cross the pipe.
   (c) both: resolver rules as the outer wall, plus `Fetch` for per-work
   narrowing and for Response-stage capture.
-  Recommended: (c) without Response-stage capture. The resolver wall covers
+  **Decided: (c)**, without Response-stage capture. The resolver wall covers
   everything Chrome starts before an attach can land, and `Fetch` stays the
-  enforcement the acceptance test names.
+  enforcement the acceptance test names. Because cookie headers transit the
+  pipe for intercepted requests, the parser must keep no header field and
+  nothing may log a raw frame.
 
 ### Smaller things S4 must handle
 
