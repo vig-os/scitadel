@@ -25,4 +25,4 @@ pub mod policy;
 pub mod session;
 
 pub use policy::{Allowlist, DenyReason, Verdict, host_resolver_rules};
-pub use session::{BrowserSessionConfig, OpenedWork, SaveReport, save_opened};
+pub use session::{BrowserSessionConfig, OpenedWork, SaveReport, last_denied_urls, save_opened};

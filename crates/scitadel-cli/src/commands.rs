@@ -3390,6 +3390,7 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
                 "figure_ref_count": report.figure_ref_count,
                 "needs_browser_challenge": report.needs_browser_challenge,
                 "identity_ok": report.identity_ok,
+                "identity_mismatch_reason": report.identity_mismatch_reason,
             }))
             .unwrap()
         );
@@ -3402,21 +3403,26 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
                 "  full text: a bot challenge got in the way — finish it in the \
                  browser window and re-run"
             );
+        } else if report.identity_ok == Some(false) {
+            println!("  full text: refused — see `identity` below");
         } else {
             println!("  full text: not captured");
         }
         println!("  SI files:   {}", report.si_count);
         println!("  tables:     {}", report.table_count);
         println!("  figure refs:{}", report.figure_ref_count);
-        if let Some(ok) = report.identity_ok {
-            println!(
-                "  identity:  {}",
-                if ok {
-                    "ok"
-                } else {
-                    "MISMATCH — see `scitadel action_list`"
-                }
-            );
+        // ADR-007 §3 three-valued check: Some(true) = ok, None = unverified
+        // (not a block), Some(false) = mismatch (blocked, nothing filed).
+        match report.identity_ok {
+            Some(true) => println!("  identity:  ok"),
+            Some(false) => println!(
+                "  identity:  MISMATCH — {} — see `scitadel action_list`",
+                report
+                    .identity_mismatch_reason
+                    .as_deref()
+                    .unwrap_or("filed nothing")
+            ),
+            None => println!("  identity:  unverified (nothing corroborated, but not a block)"),
         }
     }
     Ok(())

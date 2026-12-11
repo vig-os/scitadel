@@ -26,7 +26,7 @@ use std::thread;
 use std::time::Duration;
 
 use scitadel_adapters::browser_session::{
-    Allowlist, BrowserSessionConfig, DenyReason, OpenedWork, Verdict, save_opened,
+    Allowlist, BrowserSessionConfig, DenyReason, OpenedWork, Verdict, last_denied_urls, save_opened,
 };
 use scitadel_core::ports::{Bucket, Pacer};
 use scitadel_db::sqlite::Database;
@@ -74,14 +74,22 @@ fn handle_conn(
     responder: &Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync + 'static>,
     hits: &AtomicUsize,
 ) {
-    hits.fetch_add(1, Ordering::SeqCst);
     let mut buf = [0u8; 8192];
     let n = match s.read(&mut buf) {
+        Ok(0) | Err(_) => return,
         Ok(n) => n,
-        Err(_) => return,
     };
     let req = String::from_utf8_lossy(&buf[..n]).to_string();
     let first = req.lines().next().unwrap_or("");
+    // Only count a hit when a real HTTP request arrives. Chrome's Fetch
+    // interception runs *before* the HTTP bytes are sent, but Chrome may
+    // still open a preconnect TCP socket to the destination; those sockets
+    // accept but never deliver HTTP data, and must not be counted as
+    // "the allowlist let an escape through."
+    if !(first.ends_with("HTTP/1.1") || first.ends_with("HTTP/1.0")) {
+        return;
+    }
+    hits.fetch_add(1, Ordering::SeqCst);
     let path = first.split_whitespace().nth(1).unwrap_or("/");
     let (status, body, ctype) = responder(path);
     let response = format!(
@@ -158,12 +166,14 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
         });
     let evil = start_server("127.0.0.2:0", evil_responder);
 
-    // Publisher server on 127.0.0.1. Serves `/article` with escape
-    // attempts to `http://evil.example/...`, `/paper.pdf` (a tiny
-    // valid-ish PDF), and `/si.pdf`.
+    // Publisher server on 127.0.0.1. Serves `/article` with escape attempts
+    // to `http://evil.example/...`, a tiny valid-ish `/paper.pdf`, a
+    // redirect endpoint used to prove the "a redirect to a non-publisher
+    // origin is blocked" criterion, and an SI link whose path matches the
+    // SI-link detector.
     let publisher_responder: Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync> =
         Arc::new(move |path: &str| match path {
-            "/article" => (
+            p if p == "/article" || p.starts_with("/article?") => (
                 "200 OK".into(),
                 ARTICLE_HTML.as_bytes().to_vec(),
                 "text/html".into(),
@@ -179,10 +189,19 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
                 },
                 "application/pdf".into(),
             ),
-            "/si.pdf" => (
+            "/suppl.pdf" => (
                 "200 OK".into(),
                 b"%PDF-1.4\nSI fixture\n%%EOF\n".to_vec(),
                 "application/pdf".into(),
+            ),
+            "/redirect" => (
+                // A real HTTP redirect to a non-publisher origin — the
+                // criterion the test is named for. Chrome follows the
+                // redirect and the next request is to `http://evil.example/...`
+                // which the per-request allowlist refuses.
+                "302 Found\r\nLocation: http://evil.example/redirected".into(),
+                Vec::new(),
+                "text/plain".into(),
             ),
             _ => (
                 "404 Not Found".into(),
@@ -213,7 +232,16 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
         chrome_path: PathBuf::from(&chrome),
         profile_dir: profile.clone(),
         allowlist: allow.clone(),
-        extra_args: vec!["--headless=new".into(), "--no-sandbox".into()],
+        extra_args: vec![
+            "--headless=new".into(),
+            "--no-sandbox".into(),
+            // Headless Chrome's default popup blocker swallows window.open
+            // and target=_blank before the browser even attempts them.
+            // We *want* the browser to attempt the escape so the per-request
+            // allowlist is the one that refuses it — otherwise the test's
+            // "evil hits == 0" assertion would be vacuous.
+            "--disable-popup-blocking".into(),
+        ],
         // Map `publisher.example` and `evil.example` to the fixture ports;
         // Chrome then sees those hostnames in the request URL (not the
         // loopback IP), so the per-request private-address check doesn't
@@ -248,12 +276,14 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
         article_url: "http://publisher.example/article".into(),
     };
 
+    let pub_hits_before = pub_server.hits.load(Ordering::SeqCst);
     let result = tokio::time::timeout(
         Duration::from_secs(60),
         save_opened(&db, pacer, &http, &cfg, &work),
     )
     .await
     .expect("save_opened timed out");
+    let pub_hits = pub_server.hits.load(Ordering::SeqCst) - pub_hits_before;
 
     // Even if the save itself errored (e.g. the full-text fetch failed
     // because the private-address guard denied the page URL), the escape
@@ -264,6 +294,25 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
         evil_hits, 0,
         "the evil origin was reached {evil_hits} times: allowlist let an escape through"
     );
+
+    // Not-vacuous: the publisher *was* hit (the article page loaded) and
+    // the per-request allowlist *did* refuse specific evil-origin URLs.
+    // Without this, "evil hits == 0" could mean "escape attempts never
+    // fired" — which the spike warned against (#255 R2 (c)).
+    assert!(
+        pub_hits >= 1,
+        "the publisher server was never hit: the test proved nothing \
+         (host-resolver-rules or the Fetch handler is broken)"
+    );
+    let denied = last_denied_urls();
+    for marker in ["/fetch", "/beacon", "/worker", "/redirected"] {
+        assert!(
+            denied.iter().any(|u| u.contains(marker)),
+            "expected the browser to attempt (and have blocked) a request \
+             containing `{marker}`, but it did not — the escape-route \
+             observation is vacuous. denied={denied:?}"
+        );
+    }
 
     let report = result.expect("save_opened failed");
 

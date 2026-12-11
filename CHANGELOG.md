@@ -210,6 +210,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Tier-4 browser-session route now files the full-text PDF end to
+  end** ([#256](https://github.com/vig-os/scitadel/issues/256)). Three
+  bugs blocked the acceptance test the first time around:
+  - `chrome_args` combined `MAP <host> <replacement>` entries from
+    `host_map` with the base allowlist's `EXCLUDE <host>`, and
+    Chrome's resolver-rules engine iterates *all* rules — the
+    EXCLUDE overrode the MAP and the test's `publisher.example`
+    never resolved to the fixture port. The builder now suppresses
+    `EXCLUDE` for any host that already has a specific `MAP` entry.
+  - `inspect_page` returned `citation_pdf_url` exactly as the meta
+    tag spelled it, so a relative URL like `/paper.pdf` fell out as
+    `UnsupportedScheme("")` in the allowlist check and the PDF was
+    never saved. The in-page helper now resolves the URL against
+    `location.href` before handing it back.
+  - The post-fetch identity check conflated `unverified` with
+    `mismatch` and ran *after* the save, so a mismatch could leave
+    an artefact on disk and `unverified` looked like a block.
+    ADR-007 §3 says only `mismatch` blocks and `unverified` does
+    not; the check now runs **before** filing and a mismatch
+    returns early with `SaveReport { identity_ok: Some(false),
+    identity_mismatch_reason: Some(_), .. }` while `unverified`
+    reports `identity_ok: None` and proceeds. The real-Chrome
+    acceptance test (`SCITADEL_TEST_CHROME=<chromium> cargo test -p
+    scitadel-adapters --features browser-session --test
+    browser_session`) now passes, and asserts the four escape
+    shapes (popup, `target=_blank`, worker, redirect) were each
+    observed in the browser and blocked by the allowlist — not
+    merely absent from the "evil" server's log.
 - **The `patentsview` source works again**
   ([#268](https://github.com/vig-os/scitadel/issues/268)). USPTO paused
   its PatentSearch API on 2026-03-20 and `search.patentsview.org` no

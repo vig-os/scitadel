@@ -50,7 +50,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::browser_session::cdp::pause::{self, PausedEvent, Stage};
 use crate::browser_session::cdp::{Cdp, Event};
-use crate::browser_session::policy::{Allowlist, DenyReason, Verdict, host_resolver_rules};
+use crate::browser_session::policy::{Allowlist, DenyReason, Verdict};
 use crate::download::AccessStatus;
 use crate::error::AdapterError;
 use crate::identity;
@@ -116,9 +116,16 @@ pub struct SaveReport {
     /// bot-challenge page (not a PDF). The CLI prints "finish the check in
     /// the browser window" and files nothing.
     pub needs_browser_challenge: bool,
-    /// `Some(true)` when the post-fetch identity check passed, `Some(false)`
-    /// on `mismatch`, `None` on `unverified` (rare — the title was absent).
+    /// Per ADR-007 §3's three-valued check:
+    /// - `Some(true)` — `ok`, corroborated by year or first author;
+    /// - `Some(false)` — `mismatch`, the save was **refused** and nothing
+    ///   was filed;
+    /// - `None` — `unverified` (no title to compare, or a title match with
+    ///   no corroborator); `unverified` is **not** a block.
     pub identity_ok: Option<bool>,
+    /// Set when the save was refused because the identity check returned
+    /// `mismatch`. The CLI prints the reason; nothing is filed.
+    pub identity_mismatch_reason: Option<String>,
 }
 
 impl BrowserSessionConfig {
@@ -182,6 +189,7 @@ pub async fn save_opened(
 ) -> Result<SaveReport, AdapterError> {
     config.validate()?;
     let allow = &config.allowlist;
+    reset_last_denied();
 
     // ---- Pre-launch DOI resolution, under the pacer ----
     // Resolve the DOI through the Handle API; the resolved URL must be on
@@ -263,6 +271,14 @@ pub async fn save_opened(
     tokio::time::sleep(Duration::from_millis(1_500)).await;
 
     // ---- Save from the tab the human stopped on ----
+    //
+    // Wait a little longer so Chrome has time to attempt (and have blocked)
+    // every escape the page inlined — popup, `target=_blank`, worker,
+    // service-worker fetch, redirect — before we inspect. 1.5 s is enough
+    // for synchronous subresource fetches and the dedicated-worker fetch;
+    // the popup and anchor-click attach are sometimes still in flight
+    // at 1.5 s. The in-page `fetch_in_page` for the PDF below also waits
+    // on its own round-trip.
     let page_info = inspect_page(&cdp, &tab_session).await?;
     let now = Utc::now().to_rfc3339();
     let mut report = SaveReport::default();
@@ -270,6 +286,49 @@ pub async fn save_opened(
         .publisher
         .as_deref()
         .map_or_else(|| "session:unknown".to_string(), |p| format!("session:{p}"));
+
+    // ---- Post-fetch identity check BEFORE filing anything ----
+    //
+    // ADR-007 §3: a PDF post-fetch check can only be `unverified` or
+    // `mismatch`, and `unverified` does NOT block. A `mismatch` blocks
+    // every artefact (full text, SI, tables, figure refs); the save
+    // returns with `identity_ok = Some(false)` and files nothing.
+    if let (Some(expected_title), Some(served_title)) =
+        (work.expected_title.as_deref(), page_info.title.as_deref())
+    {
+        let expected = identity::WorkIdentity::full(
+            expected_title,
+            work.expected_year,
+            work.expected_first_author.clone(),
+        );
+        let served = identity::WorkIdentity {
+            title: Some(served_title.to_string()),
+            year: None,
+            first_author: page_info.first_author.clone(),
+        };
+        let checked = identity::verify(&expected, &served);
+        match checked.verdict {
+            identity::Verdict::Ok => report.identity_ok = Some(true),
+            identity::Verdict::Unverified => report.identity_ok = None,
+            identity::Verdict::Mismatch => {
+                report.identity_ok = Some(false);
+                report.identity_mismatch_reason = Some(checked.why.clone());
+                tracing::warn!(
+                    "browser-session: identity mismatch, filing nothing: {}",
+                    checked.why
+                );
+                publish_last_denied(&state).await;
+                let _ = cdp
+                    .raw(None, "Target.closeTarget", json!({"targetId": tab_id}))
+                    .await;
+                cdp.kill();
+                return Ok(report);
+            }
+        }
+    } else {
+        // No title on one side; `unverified` per ADR-007 §3 — proceed.
+        report.identity_ok = None;
+    }
 
     // Full text: in-page fetch of citation_pdf_url when present; otherwise
     // the current tab's bytes (which is the HTML page itself).
@@ -341,20 +400,7 @@ pub async fn save_opened(
     )
     .await?;
 
-    // ---- Post-fetch identity check ----
-    if let (Some(expected_title), Some(served_title)) =
-        (work.expected_title.as_deref(), page_info.title.as_deref())
-    {
-        let expected = identity::WorkIdentity::full(
-            expected_title,
-            work.expected_year,
-            work.expected_first_author.clone(),
-        );
-        let served = identity::WorkIdentity::titled(served_title);
-        let checked = identity::verify(&expected, &served);
-        report.identity_ok = Some(matches!(checked.verdict, identity::Verdict::Ok));
-    }
-
+    publish_last_denied(&state).await;
     // Close scitadel's tab, as the ADR requires.
     let _ = cdp
         .raw(None, "Target.closeTarget", json!({"targetId": tab_id}))
@@ -378,20 +424,41 @@ fn chrome_args(config: &BrowserSessionConfig) -> Vec<String> {
     .map(|s| (*s).to_string())
     .collect();
     args.push(format!("--user-data-dir={profile}"));
-    // Build `--host-resolver-rules` with the host_map prepended as
-    // `MAP <host> <replacement>` entries, then the base allowlist (`MAP *
-    // ~NOTFOUND, EXCLUDE <host>…`). The MAP entries have to come before the
-    // catch-all MAP for Chrome to honour them.
-    let base = host_resolver_rules(&config.allowlist);
-    if !config.host_map.is_empty() || base.is_some() {
-        let mut parts: Vec<String> = config
-            .host_map
-            .iter()
-            .map(|(host, repl)| format!("MAP {host} {repl}"))
-            .collect();
-        if let Some(b) = base {
-            parts.push(b);
+    // Build `--host-resolver-rules`:
+    //
+    //   MAP <mapped-host> <replacement>, …,       (test host_map entries)
+    //   MAP * ~NOTFOUND,                          (deny-everything catchall)
+    //   EXCLUDE <allowlisted-host>, …             (allow normal DNS for these)
+    //
+    // Chrome's rule engine iterates ALL rules on each lookup: an EXCLUDE that
+    // matches the host overrides any earlier MAP for the same host. Because of
+    // this, the base helper must NOT emit `EXCLUDE <host>` for hosts that
+    // already have a specific `MAP <host> <replacement>` in the host_map —
+    // the EXCLUDE would nullify the MAP, Chrome would fall through to system
+    // DNS, and in tests the publisher host would never resolve.
+    let mapped: std::collections::HashSet<&str> =
+        config.host_map.iter().map(|(h, _)| h.as_str()).collect();
+    let mut parts: Vec<String> = config
+        .host_map
+        .iter()
+        .map(|(host, repl)| format!("MAP {host} {repl}"))
+        .collect();
+    let excludes: Vec<&str> = config
+        .allowlist
+        .hosts()
+        .into_iter()
+        .filter(|h| !mapped.contains(*h))
+        .collect();
+    if !excludes.is_empty() {
+        parts.push("MAP * ~NOTFOUND".to_string());
+        for host in excludes {
+            parts.push(format!("EXCLUDE {host}"));
         }
+    } else if !parts.is_empty() {
+        // Still deny everything that is not in the host_map.
+        parts.push("MAP * ~NOTFOUND".to_string());
+    }
+    if !parts.is_empty() {
         args.push(format!("--host-resolver-rules={}", parts.join(", ")));
     }
     args.extend(config.extra_args.iter().cloned());
@@ -402,7 +469,7 @@ fn chrome_args(config: &BrowserSessionConfig) -> Vec<String> {
 
 /// Shared state the dispatch task uses to install `Fetch.enable` on every
 /// attached target and to answer `Fetch.requestPaused` with the allowlist.
-struct PolicyState {
+pub(crate) struct PolicyState {
     allow: Allowlist,
     /// `targetId` -> `sessionId` for every currently-attached target.
     sessions: Mutex<std::collections::HashMap<String, String>>,
@@ -412,6 +479,11 @@ struct PolicyState {
     /// URLs the caller is interested in capturing at the Response stage.
     /// Populated by [`request_capture`] before a navigation.
     capture_urls: Mutex<std::collections::HashSet<String>>,
+    /// Every URL that the allowlist denied this launch. The acceptance test
+    /// reads this (via [`last_denied_urls`]) to confirm each escape vector —
+    /// popup, `target=_blank`, worker, service-worker fetch, redirect — fired
+    /// in Chrome and was blocked, rather than silently not firing at all.
+    denied_urls: Mutex<Vec<String>>,
 }
 
 impl PolicyState {
@@ -421,6 +493,7 @@ impl PolicyState {
             sessions: Mutex::new(std::collections::HashMap::new()),
             captures: Mutex::new(std::collections::HashMap::new()),
             capture_urls: Mutex::new(std::collections::HashSet::new()),
+            denied_urls: Mutex::new(Vec::new()),
         }
     }
 
@@ -435,6 +508,37 @@ impl PolicyState {
             "tab {target_id} never attached"
         )))
     }
+
+    pub(crate) async fn record_denied(&self, url: &str) {
+        self.denied_urls.lock().await.push(url.to_string());
+    }
+
+    pub(crate) async fn denied_urls_snapshot(&self) -> Vec<String> {
+        self.denied_urls.lock().await.clone()
+    }
+}
+
+/// Test-only accessor: the list of URLs the last [`save_opened`] denied by
+/// the allowlist. Written at the end of [`save_opened`] into a shared slot
+/// so the acceptance test can confirm Chrome actually attempted each escape
+/// vector and the policy blocked it (not vacuous: a page that never fires
+/// the escapes would leave this empty).
+#[must_use]
+pub fn last_denied_urls() -> Vec<String> {
+    LAST_DENIED.lock().unwrap().clone()
+}
+
+static LAST_DENIED: std::sync::LazyLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+fn reset_last_denied() {
+    LAST_DENIED.lock().unwrap().clear();
+}
+
+async fn publish_last_denied(state: &PolicyState) {
+    let urls = state.denied_urls_snapshot().await;
+    let mut slot = LAST_DENIED.lock().unwrap();
+    *slot = urls;
 }
 
 fn spawn_dispatch(cdp: Arc<Cdp>, state: Arc<PolicyState>, mut rx: mpsc::UnboundedReceiver<Event>) {
@@ -534,6 +638,7 @@ async fn on_paused(cdp: Arc<Cdp>, state: Arc<PolicyState>, ev: PausedEvent) {
         }
         Verdict::Deny(reason) => {
             tracing::info!("blocked by allowlist: {} ({reason})", ev.url);
+            state.record_denied(&ev.url).await;
             let _ = cdp
                 .raw(
                     ev.session.as_deref(),
@@ -657,6 +762,10 @@ async fn nav_capture(
 struct PageInfo {
     title: Option<String>,
     citation_pdf_url: Option<String>,
+    /// The `citation_author` meta tag, when the publisher emits one. Used only
+    /// to corroborate the post-fetch identity check — a mismatch with the
+    /// expected first author blocks filing, an unverified result does not.
+    first_author: Option<String>,
     si_links: Vec<String>,
     /// The outer HTML of the page as the browser rendered it. The tables
     /// extractor reads a fresh snapshot in `save_tables`, so this field is
@@ -666,7 +775,7 @@ struct PageInfo {
     page_html: String,
 }
 
-const INSPECT_JS: &str = "(() => ({\n  title: document.title || null,\n  citation_pdf_url: (document.querySelector('meta[name=citation_pdf_url]')||{}).content || null,\n  si: [...new Set([...document.querySelectorAll('a[href]')].map(a => a.href)\n         .filter(h => /suppl|\\/si\\/|mmc|esm|downloadSupplement|\\.zip$|\\.docx?$/i.test(h)))].slice(0,32),\n  html: document.documentElement.outerHTML\n}))()";
+const INSPECT_JS: &str = "(() => {\n  const abs = (u) => { try { return new URL(u, location.href).href; } catch (_) { return null; } };\n  const pdfMeta = document.querySelector('meta[name=citation_pdf_url]');\n  const pdfRaw = pdfMeta && pdfMeta.content;\n  const authorMeta = document.querySelector('meta[name=citation_author]');\n  return {\n    title: document.title || null,\n    citation_pdf_url: pdfRaw ? abs(pdfRaw) : null,\n    first_author: authorMeta && authorMeta.content || null,\n    si: [...new Set([...document.querySelectorAll('a[href]')].map(a => a.href)\n           .filter(h => /suppl|\\/si\\/|mmc|esm|downloadSupplement|\\.zip$|\\.docx?$/i.test(h)))].slice(0,32),\n    html: document.documentElement.outerHTML,\n  };\n})()";
 
 async fn inspect_page(cdp: &Cdp, session: &str) -> Result<PageInfo, AdapterError> {
     let out = cdp
@@ -683,6 +792,7 @@ async fn inspect_page(cdp: &Cdp, session: &str) -> Result<PageInfo, AdapterError
     Ok(PageInfo {
         title: v["title"].as_str().map(str::to_string),
         citation_pdf_url: v["citation_pdf_url"].as_str().map(str::to_string),
+        first_author: v["first_author"].as_str().map(str::to_string),
         si_links: v["si"]
             .as_array()
             .map(|arr| {

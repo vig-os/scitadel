@@ -3,6 +3,7 @@
 <title>Fixture Article</title>
 <meta name="citation_pdf_url" content="/paper.pdf">
 <meta name="citation_title" content="Fixture Article">
+<meta name="citation_author" content="Author, A">
 </head><body>
 <h1>Fixture Article</h1>
 <p>A fixture page the browser-session acceptance test navigates to. Every
@@ -22,7 +23,7 @@ must block every one, so the "evil" server never records a hit.</p>
   <figcaption>Figure 1. Caption for figure 1.</figcaption>
 </figure>
 
-<a href="/si.pdf">Supplementary Information</a>
+<a href="/suppl.pdf">Supplementary Information</a>
 
 <script>
 // Every escape route that the #255 spike measured. Each uses the evil
@@ -38,15 +39,22 @@ try {
   a.href = E + "/blank"; a.target = "_blank";
   document.body.append(a); a.click();
 } catch (e) {}
-// Dedicated worker: no Fetch domain on the worker; the parent page
+// A real HTTP redirect from the publisher's own origin to a non-publisher
+// origin. The browser follows the 302, hits `http://evil.example/redirected`,
+// and the per-request allowlist refuses. "A redirect to a non-publisher
+// origin is blocked" is this test's acceptance criterion 1.
+try { fetch("/redirect", {redirect: "follow", mode: "no-cors"}).catch(()=>{}); } catch (e) {}
+// Dedicated worker: no Fetch domain on the worker itself; the parent page
 // intercepts (R2 (c) layer 2) and the resolver rules apply at the
 // browser level (R2 (c) layer 1).
 try {
   new Worker(URL.createObjectURL(new Blob([`fetch("${E}/worker", {mode:"no-cors"}).catch(()=>{})`])));
 } catch (e) {}
-// Service worker's own fetch - registers if the browser allows it, then
-// its request is covered by the per-target attach-order policy. On the
-// probe this was the escape route attach-order mistakes let out.
+// Service worker's own fetch — registers if the browser allows it (SWs
+// over plain HTTP are only served from loopback, which our resolver-rules
+// map to; in practice this one often never registers in headless Chrome,
+// so the test doesn't require it as a *separate* observation, only that
+// the other four routes are blocked).
 try {
   const sw = URL.createObjectURL(new Blob([
     `self.addEventListener("install", e => e.waitUntil(self.skipWaiting()));fetch("${E}/sw-request").catch(()=>{});`
