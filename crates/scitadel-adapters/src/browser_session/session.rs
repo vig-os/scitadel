@@ -123,6 +123,32 @@ pub struct BrowserSessionConfig {
     /// this. The CLI's `load_browser_session_config` leaves it empty and
     /// no config.toml key reads into it.
     pub test_only_insecure_origins: Vec<String>,
+    /// Test-only hook: when true, the launch builds a Chrome command line
+    /// WITHOUT the layer-1 `MAP * ~NOTFOUND` wall (so every host_map
+    /// entry still applies, but nothing catches unmapped hostnames) AND
+    /// the dispatch skips `Fetch.enable` on every attached target (so
+    /// the layer-2 allowlist check never fires). This is the *control*
+    /// configuration for the negative-control acceptance test: the same
+    /// article page is loaded through the same real Chrome, without
+    /// either protection layer, and the escape vectors (fetch, popup,
+    /// redirect, WebSocket) are observed actually reaching the evil
+    /// server. A control that goes through reqwest would miss a bug
+    /// where Chrome's networking is quietly off; a control through real
+    /// Chrome with protections off proves the escape vectors are
+    /// reachable in principle.
+    ///
+    /// Unreachable from user config: the CLI's `load_browser_session_config`
+    /// leaves it false and no config.toml key reads into it.
+    pub test_only_disable_protections: bool,
+    /// Test-only hook: when true, `save_opened` returns `Err(...)` after
+    /// Chrome is launched and the first tab has been attached — before
+    /// the first human-wait call. The acceptance test uses this to prove
+    /// that `BrowserGuard`'s `Drop` kills Chrome on an error exit path
+    /// (test 6: Chrome is gone after an error).
+    ///
+    /// Unreachable from user config: the CLI's `load_browser_session_config`
+    /// leaves it false and no config.toml key reads into it.
+    pub test_only_force_error_after_launch: bool,
 }
 
 /// The queued work the human is about to open.
@@ -330,6 +356,10 @@ pub async fn save_opened(
         &launch_args,
     )?;
 
+    // Publish the Chrome child's PID for the acceptance test's
+    // "Chrome is gone after an error" assertion (test 6).
+    *LAST_CHROME_PID.lock().unwrap() = Some(cdp.pid());
+
     // Guard that kills Chrome on every exit path from here on.
     let guard = BrowserGuard::new(cdp.clone());
 
@@ -344,7 +374,10 @@ pub async fn save_opened(
     }
 
     // Dispatch events in a task.
-    let state = Arc::new(PolicyState::new(allow.clone()));
+    let state = Arc::new(PolicyState::new(
+        allow.clone(),
+        config.test_only_disable_protections,
+    ));
     spawn_dispatch(cdp.clone(), state.clone(), ev_rx);
 
     // Browser-level auto-attach: catches every target (tab, popup, iframe,
@@ -356,6 +389,15 @@ pub async fn save_opened(
     let tab_id = create_tab(&cdp).await?;
     let tab_session = state.wait_for_session(&tab_id).await?;
     navigate(&cdp, &tab_session, &work.article_url).await?;
+
+    // Test-only hook: return an error AFTER Chrome launched and the first
+    // tab attached. The acceptance test uses this to prove `BrowserGuard`
+    // kills Chrome on an error exit path (test 6).
+    if config.test_only_force_error_after_launch {
+        return Err(AdapterError::Other(
+            "test_only_force_error_after_launch tripped (test 6)".into(),
+        ));
+    }
 
     // ---- Challenge/sign-in retry loop ----
     //
@@ -710,24 +752,35 @@ fn chrome_args(config: &BrowserSessionConfig) -> Vec<String> {
         .iter()
         .map(|(host, repl)| format!("MAP {host} {repl}"))
         .collect();
-    let filtered_allow = {
-        let hosts: Vec<&str> = config
-            .allowlist
-            .hosts()
-            .into_iter()
-            .filter(|h| !mapped.contains(*h))
-            .collect();
-        Allowlist::new(hosts)
-    };
-    if let Some(base_rules) = host_resolver_rules(&filtered_allow) {
-        for seg in base_rules.split(", ") {
-            parts.push(seg.to_string());
+    if config.test_only_disable_protections {
+        // Control configuration: keep the explicit MAP entries (so the
+        // fixture hostnames resolve) but omit the `MAP * ~NOTFOUND`
+        // wall and the EXCLUDE segments. This is what makes the
+        // negative-control test non-vacuous — Chrome's networking is
+        // real, but neither protection layer is in place.
+        if !parts.is_empty() {
+            args.push(format!("--host-resolver-rules={}", parts.join(", ")));
         }
-    } else if !parts.is_empty() {
-        parts.push("MAP * ~NOTFOUND".to_string());
-    }
-    if !parts.is_empty() {
-        args.push(format!("--host-resolver-rules={}", parts.join(", ")));
+    } else {
+        let filtered_allow = {
+            let hosts: Vec<&str> = config
+                .allowlist
+                .hosts()
+                .into_iter()
+                .filter(|h| !mapped.contains(*h))
+                .collect();
+            Allowlist::new(hosts)
+        };
+        if let Some(base_rules) = host_resolver_rules(&filtered_allow) {
+            for seg in base_rules.split(", ") {
+                parts.push(seg.to_string());
+            }
+        } else if !parts.is_empty() {
+            parts.push("MAP * ~NOTFOUND".to_string());
+        }
+        if !parts.is_empty() {
+            args.push(format!("--host-resolver-rules={}", parts.join(", ")));
+        }
     }
     // Test-only hook: pass `--unsafely-treat-insecure-origin-as-secure=…`
     // so service workers can register from the fixture origin. This bypass
@@ -763,14 +816,21 @@ pub(crate) struct PolicyState {
     /// popup, `target=_blank`, worker, service-worker fetch, redirect — fired
     /// in Chrome and was blocked, rather than silently not firing at all.
     denied_urls: Mutex<Vec<String>>,
+    /// Mirrors [`BrowserSessionConfig::test_only_disable_protections`]: when
+    /// true, `on_attach` skips `Fetch.enable` on every target (so the
+    /// layer-2 allowlist check never fires) and still releases the
+    /// `waitingForDebugger` so the target can run. Only the negative-control
+    /// acceptance test turns this on.
+    disable_protections: bool,
 }
 
 impl PolicyState {
-    fn new(allow: Allowlist) -> Self {
+    fn new(allow: Allowlist, disable_protections: bool) -> Self {
         Self {
             allow,
             sessions: Mutex::new(std::collections::HashMap::new()),
             denied_urls: Mutex::new(Vec::new()),
+            disable_protections,
         }
     }
 
@@ -805,11 +865,25 @@ pub fn last_denied_urls() -> Vec<String> {
     LAST_DENIED.lock().unwrap().clone()
 }
 
+/// Test-only accessor: the PID of the Chrome child the last [`save_opened`]
+/// launched. `None` until `save_opened` has launched Chrome at least once
+/// in this process. The acceptance test for "Chrome is gone after an error"
+/// reads this AFTER a failed `save_opened` and asserts the OS no longer
+/// recognises a process at that id (fail-closed via `BrowserGuard::drop`).
+#[must_use]
+pub fn last_chrome_pid() -> Option<u32> {
+    *LAST_CHROME_PID.lock().unwrap()
+}
+
 static LAST_DENIED: std::sync::LazyLock<std::sync::Mutex<Vec<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
+static LAST_CHROME_PID: std::sync::LazyLock<std::sync::Mutex<Option<u32>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
 fn reset_last_denied() {
     LAST_DENIED.lock().unwrap().clear();
+    *LAST_CHROME_PID.lock().unwrap() = None;
 }
 
 async fn publish_last_denied(state: &PolicyState) {
@@ -867,21 +941,29 @@ async fn on_attach(cdp: Arc<Cdp>, state: Arc<PolicyState>, ev: Event) {
     // running without the Fetch handler is one the allowlist cannot enforce
     // against. Close it instead and leave it recorded on the denied list
     // so the user sees the allowlist refused it.
-    let fetch_ok = cdp.fetch_enable(&sid).await.is_ok();
-    if !fetch_ok {
-        tracing::warn!(
-            target_type = %ty,
-            target_id = %tid,
-            "Fetch.enable failed for target; closing it rather than releasing \
-             the waitingForDebugger — fail-closed per #256 blocker review"
-        );
-        state
-            .record_denied(&format!("<fetch-enable-failed:{ty}:{tid}>"))
-            .await;
-        if !tid.is_empty() {
-            let _ = cdp.target_close_target(&tid).await;
+    //
+    // Test-only exception: the negative-control acceptance test runs with
+    // `test_only_disable_protections` so it can confirm the escape
+    // vectors DO reach the evil server with no protections in place. In
+    // that mode we skip `Fetch.enable` entirely; the target still has to
+    // be released or Chrome hangs on the waitingForDebugger.
+    if !state.disable_protections {
+        let fetch_ok = cdp.fetch_enable(&sid).await.is_ok();
+        if !fetch_ok {
+            tracing::warn!(
+                target_type = %ty,
+                target_id = %tid,
+                "Fetch.enable failed for target; closing it rather than releasing \
+                 the waitingForDebugger — fail-closed per #256 blocker review"
+            );
+            state
+                .record_denied(&format!("<fetch-enable-failed:{ty}:{tid}>"))
+                .await;
+            if !tid.is_empty() {
+                let _ = cdp.target_close_target(&tid).await;
+            }
+            return;
         }
-        return;
     }
     // Nested auto-attach on page/iframe AND every worker target catches
     // their children (popups, sub-iframes, worker-in-worker, service
@@ -1634,6 +1716,8 @@ mod tests {
             extra_args: vec![],
             host_map: vec![],
             test_only_insecure_origins: vec![],
+            test_only_disable_protections: false,
+            test_only_force_error_after_launch: false,
         }
     }
 
@@ -1732,6 +1816,8 @@ mod tests {
             extra_args: vec![],
             host_map: vec![],
             test_only_insecure_origins: vec![],
+            test_only_disable_protections: false,
+            test_only_force_error_after_launch: false,
         };
         let args = chrome_args(&cfg);
         let rules = args
@@ -1748,6 +1834,45 @@ mod tests {
                 "chrome_args rules missing policy-produced segment `{seg}`: {rules}"
             );
         }
+    }
+
+    #[test]
+    fn disable_protections_omits_the_wall_and_the_excludes() {
+        // Control-mode chrome_args: with `test_only_disable_protections`,
+        // the launch keeps the explicit MAP entries (so fixture hostnames
+        // resolve) but omits the `MAP * ~NOTFOUND` wall AND every
+        // EXCLUDE segment. Both protection layers are then off: the
+        // layer-1 resolver wall (gone here) and the layer-2 Fetch check
+        // (skipped in `on_attach`; see the corresponding path in that
+        // function). This proves the control-config flag does what its
+        // doc comment promises.
+        let mut cfg = basic_cfg();
+        cfg.allowlist = Allowlist::new(["publisher.example"]);
+        cfg.host_map = vec![
+            ("publisher.example".into(), "127.0.0.1:8080".into()),
+            ("evil.example".into(), "127.0.0.2:8081".into()),
+        ];
+        cfg.test_only_disable_protections = true;
+        let args = chrome_args(&cfg);
+        let rules = args
+            .iter()
+            .find(|a| a.starts_with("--host-resolver-rules="))
+            .expect("resolver rules present")
+            .trim_start_matches("--host-resolver-rules=")
+            .to_string();
+        assert!(
+            !rules.contains("MAP * ~NOTFOUND"),
+            "disable_protections must drop the catch-all wall: {rules}"
+        );
+        assert!(
+            !rules.contains("EXCLUDE"),
+            "disable_protections must drop EXCLUDE segments: {rules}"
+        );
+        // MAPs are still in place; without them the fixture hostnames
+        // would not resolve at all (the control is reachable through
+        // Chrome, not reqwest).
+        assert!(rules.contains("MAP publisher.example"));
+        assert!(rules.contains("MAP evil.example"));
     }
 
     #[test]

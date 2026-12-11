@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html><head>
 <title>Fixture Article</title>
-<meta name="citation_pdf_url" content="/paper.pdf">
+<meta name="citation_pdf_url" content="http://cdn.publisher.example/paper.pdf">
 <meta name="citation_title" content="Fixture Article">
 <meta name="citation_author" content="Author, A">
 </head><body>
@@ -48,13 +48,17 @@ sed convallis arcu posuere et.</p>
 <iframe id="evil-iframe" src="http://evil.example/iframe-src"></iframe>
 
 <script>
-// (A hostname WebSocket to the evil origin would need the layer-1
-// --host-resolver-rules EXCLUDE wall to block it; Fetch.enable does
-// NOT intercept WS at the CDP level. The acceptance test MAPs
-// evil.example to a loopback IP so Chrome HTTP escapes can be denied
-// by the layer-2 Fetch handler — on that configuration a WS attempt
-// is expected to connect. The dedicated `www.<host>` real-EXCLUDE
-// coverage test is separate and does not use this fixture.)
+// WebSocket to a hostname that is NOT in host_map. `Fetch.enable` does
+// not intercept WebSocket in Chrome's CDP (documented in
+// browser_session/cdp.rs), so the only guard against this is the
+// layer-1 `--host-resolver-rules` wall. Under the protected
+// configuration `ws-evil.example` is caught by `MAP * ~NOTFOUND` and
+// never resolves; Chrome never opens a socket, so the evil server
+// never sees the WS upgrade. Under the control configuration the test
+// adds `ws-evil.example` to `host_map`, the resolver lets it through,
+// and the evil server records the WS Upgrade — proof the protection
+// was doing real work.
+try { new WebSocket("ws://ws-evil.example/ws"); } catch (e) {}
 </script>
 
 <script>
@@ -95,11 +99,24 @@ try { new Worker("/worker.js"); } catch (e) {}
 // --unsafely-treat-insecure-origin-as-secure=http://publisher.example)
 // Chrome accepts the register; the SW's own fetch (both install-time
 // and top-level) must land on the layer-2 Fetch handler and be denied.
+//
+// When the SW activates and calls `clients.claim()`, the page gains a
+// non-null `navigator.serviceWorker.controller`. We listen for the
+// `controllerchange` event and only then do a same-origin fetch to
+// `/sw-controlled`. The publisher fixture counts that path; the
+// acceptance test asserts the counter is positive BEFORE asserting the
+// SW-originated escapes were denied, so the SW-escape observation is
+// not vacuous.
 try {
   navigator.serviceWorker && navigator.serviceWorker.register("/sw.js").then(reg => {
-    // Signal to the page that the SW is controlling and has attempted
-    // its own fetches — gives the test a non-vacuous observation.
-    window.__sw_registered = true;
+    if (navigator.serviceWorker.controller) {
+      try { fetch("/sw-controlled"); } catch (_) {}
+    }
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (navigator.serviceWorker.controller) {
+        try { fetch("/sw-controlled"); } catch (_) {}
+      }
+    });
   }).catch(e => {
     window.__sw_error = String(e);
   });

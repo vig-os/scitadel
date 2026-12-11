@@ -232,6 +232,15 @@ impl Cdp {
         c.try_wait().ok().flatten()
     }
 
+    /// The Chrome child's PID. Used by the acceptance test to prove that
+    /// `BrowserGuard` kills Chrome on every exit path from `save_opened`
+    /// — the test holds on to this PID across an error return and asserts
+    /// the OS no longer knows of a process by that id.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.child.lock().unwrap().id()
+    }
+
     /// The ONLY method names this transport sends.
     ///
     /// The structural ban is the main defence (every public wrapper is

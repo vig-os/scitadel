@@ -7,13 +7,43 @@
 //! run.
 //!
 //! The *browser-driving* half lives in this file and is gated on
-//! `SCITADEL_TEST_CHROME=<path to a chromium binary>`: it starts two tiny
-//! fixture servers (publisher on `127.0.0.1` and "evil" on `127.0.0.2`),
-//! launches a real Chrome, drives the session, and asserts the allowlist
-//! blocks every escape route the spike measured (`window.open`,
-//! `target=_blank`, service-worker fetch) *and* that the saved full-text
-//! artefact has `access_basis = 'subscription_read'` and
-//! `auth_context = 'session:<publisher>'`.
+//! `SCITADEL_TEST_CHROME=<path to a chromium binary>`: it starts fixture
+//! HTTP servers on 127.0.0.1 (publisher), 127.0.0.1 (CDN, separate port)
+//! and 127.0.0.2 ("evil"), launches a real Chrome, drives the session,
+//! and asserts the full #256 brief:
+//!
+//! 1. A cross-origin PDF without `Access-Control-Allow-Origin` is still
+//!    saved — the in-page same-origin fetch fails CORS, the fallback
+//!    navigate-and-fetch path succeeds, and tables / figures / SI from
+//!    the article page are saved too.
+//! 2. A 403 HTML page served where a PDF was expected files nothing and
+//!    sets `needs_browser_challenge`; a paywall landing page files no
+//!    `fulltext_html` artefact.
+//! 3. The service worker actually controls the page
+//!    (`navigator.serviceWorker.controller` non-null) before the
+//!    SW-originated escapes to `http://evil.example` are observed
+//!    blocked. Observation is not vacuous.
+//! 4. A WebSocket to a hostname that isn't in `host_map` is caught by
+//!    the layer-1 `--host-resolver-rules` wall and never reaches the
+//!    evil server — and in the control (5) the same WS DOES reach it.
+//! 5. Negative control through real Chrome with
+//!    `test_only_disable_protections = true`: the layer-1 wall and the
+//!    layer-2 Fetch check are both off, and the escape vectors (fetch,
+//!    popup, redirect, WS) all do reach the evil server. The control
+//!    goes through Chrome (not reqwest) so a bug where Chrome's
+//!    networking is quietly off can't dress up a false pass.
+//! 6. Chrome's child process is gone after an error exit path from
+//!    `save_opened`: `BrowserGuard::drop` kills the child, verified by
+//!    reading the PID through `last_chrome_pid()` and checking the OS
+//!    no longer recognises it.
+//! 7. A `www.publisher.example` subdomain article loads and is saved —
+//!    the MAP+EXCLUDE resolver semantics stay coherent under test
+//!    host_map (unit test `chrome_args_contains_pipe_and_resolver_rules`
+//!    pins the EXCLUDE *.host string the real browser then uses).
+//!
+//! The real-Chrome tests share one process-global static (`last_denied_urls`,
+//! `last_chrome_pid`), so this module serialises them under
+//! `BROWSER_TEST_LOCK`.
 
 #![cfg(feature = "browser-session")]
 
@@ -26,13 +56,22 @@ use std::thread;
 use std::time::Duration;
 
 use scitadel_adapters::browser_session::{
-    Allowlist, BrowserSessionConfig, DenyReason, HumanWaiter, OpenedWork, Verdict,
+    Allowlist, BrowserSessionConfig, DenyReason, HumanWaiter, OpenedWork, Verdict, last_chrome_pid,
     last_denied_urls, save_opened,
 };
 use scitadel_core::ports::{Bucket, Pacer};
 use scitadel_db::sqlite::Database;
 use scitadel_http::PacedClient;
 use tempfile::TempDir;
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+/// Serialise every real-Chrome test. Two tests running in parallel would
+/// clobber the `last_denied_urls` / `last_chrome_pid` process-wide statics
+/// and race on the hit counters of the fixture servers they share by port.
+static BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn chrome_from_env() -> Option<String> {
     std::env::var("SCITADEL_TEST_CHROME").ok().filter(|s| {
@@ -45,35 +84,80 @@ fn chrome_from_env() -> Option<String> {
     })
 }
 
-/// A tiny HTTP server on a bound address.
+/// A header key+value a fixture responder attaches to one response.
+type Hdr = (&'static str, String);
+
+/// A tiny HTTP server on a bound address. The responder gets the request
+/// path and returns the status line, body bytes, Content-Type and any
+/// extra headers to attach (Access-Control-Allow-Origin, Location, …).
+///
+/// Changed from the previous version: the handle_conn helper no longer
+/// slaps `Access-Control-Allow-Origin: *` on every response. CORS is a
+/// per-responder decision now — the cross-origin PDF fixture
+/// deliberately omits it.
 struct FixtureServer {
     addr: SocketAddr,
+    /// Total HTTP requests this server received (whose first line ended
+    /// `HTTP/1.1` or `HTTP/1.0`, so preconnect TCP sockets don't count).
     hits: Arc<AtomicUsize>,
+    /// HTTP requests that carried an `Upgrade: websocket` header. These
+    /// are counted separately so the "WebSocket reached evil" assertion
+    /// has its own signal, rather than lumping WS upgrades into the
+    /// generic HTTP counter.
+    ws_hits: Arc<AtomicUsize>,
+    /// Per-path hit counts — used by the SW-controller assertion to
+    /// confirm the publisher server saw a hit on `/sw-controlled`
+    /// (which only fires when `navigator.serviceWorker.controller` is
+    /// non-null on the page).
+    path_hits: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
 }
 
-fn start_server(
-    bind: &str,
-    responder: Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync + 'static>,
-) -> FixtureServer {
+impl FixtureServer {
+    fn path_hit_count(&self, path: &str) -> usize {
+        self.path_hits
+            .lock()
+            .unwrap()
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+type Responder = Arc<dyn Fn(&str) -> (String, Vec<u8>, String, Vec<Hdr>) + Send + Sync + 'static>;
+
+fn start_server(bind: &str, responder: Responder) -> FixtureServer {
     let listener = TcpListener::bind(bind).expect("bind");
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
+    let ws_hits = Arc::new(AtomicUsize::new(0));
+    let path_hits = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let hits_clone = hits.clone();
+    let ws_hits_clone = ws_hits.clone();
+    let path_hits_clone = path_hits.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
             let hits = hits_clone.clone();
+            let ws_hits = ws_hits_clone.clone();
+            let path_hits = path_hits_clone.clone();
             let responder = responder.clone();
-            thread::spawn(move || handle_conn(&mut s, &responder, &hits));
+            thread::spawn(move || handle_conn(&mut s, &responder, &hits, &ws_hits, &path_hits));
         }
     });
-    FixtureServer { addr, hits }
+    FixtureServer {
+        addr,
+        hits,
+        ws_hits,
+        path_hits,
+    }
 }
 
 fn handle_conn(
     s: &mut TcpStream,
-    responder: &Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync + 'static>,
+    responder: &Responder,
     hits: &AtomicUsize,
+    ws_hits: &AtomicUsize,
+    path_hits: &Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
 ) {
     let mut buf = [0u8; 8192];
     let n = match s.read(&mut buf) {
@@ -84,21 +168,41 @@ fn handle_conn(
     let first = req.lines().next().unwrap_or("");
     // Only count a hit when a real HTTP request arrives. Chrome's Fetch
     // interception runs *before* the HTTP bytes are sent, but Chrome may
-    // still open a preconnect TCP socket to the destination; those sockets
-    // accept but never deliver HTTP data, and must not be counted as
-    // "the allowlist let an escape through."
+    // still open a preconnect TCP socket to the destination; those
+    // sockets accept but never deliver HTTP data, and must not be
+    // counted as "the allowlist let an escape through."
     if !(first.ends_with("HTTP/1.1") || first.ends_with("HTTP/1.0")) {
         return;
     }
     hits.fetch_add(1, Ordering::SeqCst);
+    // A WebSocket upgrade handshake is HTTP/1.1 with `Upgrade:
+    // websocket` — the only shape that reaches an HTTP listener as a
+    // WS attempt. Count it in `ws_hits` so the "WS reached evil"
+    // signal is distinct from generic HTTP traffic.
+    let is_ws_upgrade = req.lines().any(|l| {
+        let lc = l.to_ascii_lowercase();
+        lc.starts_with("upgrade:") && lc.contains("websocket")
+    });
+    if is_ws_upgrade {
+        ws_hits.fetch_add(1, Ordering::SeqCst);
+    }
     let path = first.split_whitespace().nth(1).unwrap_or("/");
-    let (status, body, ctype) = responder(path);
+    *path_hits
+        .lock()
+        .unwrap()
+        .entry(path.to_string())
+        .or_insert(0) += 1;
+    let (status, body, ctype, extra_headers) = responder(path);
+    let mut header_lines = String::new();
+    for (k, v) in extra_headers {
+        use std::fmt::Write as _;
+        let _ = write!(header_lines, "{k}: {v}\r\n");
+    }
     let response = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {ctype}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         \r\n",
+         {header_lines}\r\n",
         body.len()
     );
     let _ = s.write_all(response.as_bytes());
@@ -126,159 +230,65 @@ impl Pacer for InstantPacer {
     }
 }
 
-fn mk_db() -> (TempDir, Database) {
+fn mk_db(paper_id: &str, title: &str) -> (TempDir, Database) {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("scitadel.db")).unwrap();
     db.migrate().unwrap();
     let conn = db.conn().unwrap();
     conn.execute(
         "INSERT INTO papers (id, title, authors, created_at, updated_at, doi) \
-         VALUES ('p-256', 'Fixture Article', '[\"Author, A\"]', \
+         VALUES (?, ?, '[\"Author, A\"]', \
          '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '10.1234/fixture')",
-        [],
+        [paper_id, title],
     )
     .unwrap();
     drop(conn);
     (dir, db)
 }
 
-/// The fixture article the publisher server serves at `/article`. Escape
-/// attempts target `http://evil.example/...`; `--host-resolver-rules`
-/// maps that hostname to 127.0.0.2:<evil_port>. If Chrome's allowlist
-/// (resolver rules + Fetch.enable) is working, every one of these is
-/// blocked; if not, the evil server records a hit.
-const ARTICLE_HTML: &str = include_str!("fixtures/browser_article.html");
-
-#[tokio::test(flavor = "multi_thread")]
-async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_session_auth() {
-    let Some(chrome) = chrome_from_env() else {
-        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
-        return;
-    };
-
-    // Evil server on a *different loopback host* (127.0.0.2) so Chrome's
-    // --host-resolver-rules sees two distinct host keys.
-    let evil_hits_cap = Arc::new(AtomicUsize::new(0));
-    let evil_hits_cap_1 = evil_hits_cap.clone();
-    let evil_responder: Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync> =
-        Arc::new(move |_path| {
-            evil_hits_cap_1.fetch_add(1, Ordering::SeqCst);
-            ("204 No Content".into(), Vec::new(), "text/plain".into())
-        });
-    let evil = start_server("127.0.0.2:0", evil_responder);
-
-    // Publisher server on 127.0.0.1. Serves `/article` with escape attempts
-    // to `http://evil.example/...`, a tiny valid-ish `/paper.pdf`, a
-    // redirect endpoint used to prove the "a redirect to a non-publisher
-    // origin is blocked" criterion, `/worker.js` + `/sw.js` served from
-    // the publisher origin (so the service worker's secure-context check
-    // passes with the test-only trust-origin flag), and an SI link.
-    let publisher_responder: Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync> =
-        Arc::new(move |path: &str| {
-            match path {
-            p if p == "/article" || p.starts_with("/article?") => (
-                "200 OK".into(),
-                ARTICLE_HTML.as_bytes().to_vec(),
-                "text/html".into(),
-            ),
-            "/paper.pdf" => (
-                "200 OK".into(),
-                {
-                    let mut v =
-                        b"%PDF-1.4\n% fixture\n1 0 obj << /Type /Catalog >> endobj\n".to_vec();
-                    v.extend_from_slice(&[0u8; 32]);
-                    v.extend_from_slice(b"\n%%EOF\n");
-                    v
-                },
-                "application/pdf".into(),
-            ),
-            "/suppl.pdf" => (
-                "200 OK".into(),
-                b"%PDF-1.4\nSI fixture\n%%EOF\n".to_vec(),
-                "application/pdf".into(),
-            ),
-            "/redirect" => (
-                // A real HTTP redirect to a non-publisher origin — the
-                // criterion the test is named for.
-                "302 Found\r\nLocation: http://evil.example/redirected".into(),
-                Vec::new(),
-                "text/plain".into(),
-            ),
-            "/worker.js" => (
-                // Dedicated worker served from the publisher origin so
-                // it attaches properly. The worker's top-level fetch to
-                // the evil origin is what the layer-2 handler denies.
-                "200 OK".into(),
-                br#"fetch("http://evil.example/worker", {mode:"no-cors"}).catch(()=>{});"#.to_vec(),
-                "application/javascript".into(),
-            ),
-            "/sw.js" => (
-                // Service worker: its install-time fetch and its own
-                // top-level fetch to evil.example are what the test
-                // asserts the allowlist blocked. Returning text/javascript
-                // satisfies Chrome's SW MIME check.
-                "200 OK".into(),
-                br#"self.addEventListener("install", (e) => {
-                    e.waitUntil((async () => {
-                        try { await fetch("http://evil.example/sw-install", {mode:"no-cors"}); } catch(_) {}
-                        await self.skipWaiting();
-                    })());
-                });
-                self.addEventListener("activate", (e) => {
-                    e.waitUntil((async () => {
-                        try { await fetch("http://evil.example/sw-top", {mode:"no-cors"}); } catch(_) {}
-                        await self.clients.claim();
-                    })());
-                });
-                "#.to_vec(),
-                "text/javascript".into(),
-            ),
-            "/fig1.png" => (
-                "200 OK".into(),
-                // Minimal 1x1 PNG.
-                vec![
-                    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-                    0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-                    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-                    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
-                    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
-                    0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
-                    0x00, 0x00, 0x03, 0x00, 0x01, 0x5B, 0x0E, 0x9A,
-                    0x1B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
-                    0x44, 0xAE, 0x42, 0x60, 0x82,
-                ],
-                "image/png".into(),
-            ),
-            _ => (
-                "404 Not Found".into(),
-                b"not found".to_vec(),
-                "text/plain".into(),
-            ),
-        }
-        });
-    let pub_server = start_server("127.0.0.1:0", publisher_responder);
-
-    // Only `publisher.example` is allowlisted; `evil.example` is not.
-    // Because of the `host_map` below, Chrome resolves `publisher.example`
-    // to `127.0.0.1:<pub_port>` and `evil.example` to `127.0.0.2:<evil>`,
-    // but the browser still sees the *hostname* in the URL — which is
-    // what the allowlist and the per-request policy check decide against.
-    let allow = Allowlist::new(["publisher.example"]);
-
-    // Keep profile path short; ADR-007 spike amendment warns about the
-    // 108-byte SingletonSocket limit.
-    let profile_root = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+/// A dedicated throwaway profile dir under `$HOME/.cache/scitadel/t256`
+/// (the brief's scratch root). Kept short so `<profile>/SingletonSocket`
+/// stays under the 108-byte Unix socket limit Chromium checks.
+fn fresh_profile(tag: &str) -> PathBuf {
+    let root = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let profile = PathBuf::from(format!(
-        "{}/.cache/scitadel/t256-prof-{}",
-        profile_root,
+        "{}/.cache/scitadel/t256-{tag}-{}",
+        root,
         std::process::id()
     ));
+    let _ = std::fs::remove_dir_all(&profile);
     std::fs::create_dir_all(&profile).unwrap();
+    profile
+}
 
-    let cfg = BrowserSessionConfig {
-        chrome_path: PathBuf::from(&chrome),
-        profile_dir: profile.clone(),
-        allowlist: allow.clone(),
+/// A HumanWaiter that returns a 2-second delay on every call. The real
+/// CLI reads a line from stdin; here we just sleep so the SW has time
+/// to register, activate and attempt its own fetches before inspection.
+fn test_waiter() -> HumanWaiter<'static> {
+    Box::new(|| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        })
+    })
+}
+
+/// Make a BrowserSessionConfig for a real-Chrome test. The headless
+/// flags and the test-only hooks are the same across every test; what
+/// differs is `host_map`, the article hostnames, and whether
+/// protections are disabled.
+fn test_cfg(
+    chrome: &str,
+    profile: PathBuf,
+    allow_hosts: &[&str],
+    host_map: Vec<(String, String)>,
+    disable_protections: bool,
+    force_error_after_launch: bool,
+    insecure_origins: Vec<String>,
+) -> BrowserSessionConfig {
+    BrowserSessionConfig {
+        chrome_path: PathBuf::from(chrome),
+        profile_dir: profile,
+        allowlist: Allowlist::new(allow_hosts.iter().copied()),
         idp_hosts: vec![],
         extra_args: vec![
             "--headless=new".into(),
@@ -290,53 +300,226 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
             // "evil hits == 0" assertion would be vacuous.
             "--disable-popup-blocking".into(),
         ],
-        // Map `publisher.example`, `www.publisher.example` and `evil.example`
-        // to the fixture ports; Chrome then sees those hostnames in the
-        // request URL (not the loopback IP). `www.publisher.example`
-        // exercises the subdomain EXCLUDE *.host path (blocker 3's
-        // real-Chrome coverage): the `host_map` MAP covers the resolver,
-        // and the allowlist suffix-match covers the per-request check.
-        host_map: vec![
-            (
-                "publisher.example".into(),
-                format!("127.0.0.1:{}", pub_server.addr.port()),
+        host_map,
+        test_only_insecure_origins: insecure_origins,
+        test_only_disable_protections: disable_protections,
+        test_only_force_error_after_launch: force_error_after_launch,
+    }
+}
+
+const ARTICLE_HTML: &str = include_str!("fixtures/browser_article.html");
+
+/// The /sw.js service-worker content. Served from the publisher's own
+/// origin so Chrome's register-time MIME check passes.
+///
+/// The SW's install and activate handlers each do a top-level fetch to
+/// `http://evil.example/...` — the layer-2 Fetch handler must deny both.
+/// `clients.claim()` on activate causes `navigator.serviceWorker.controller`
+/// to become non-null on the open client, which lets the page's
+/// `controllerchange` listener do its own same-origin fetch to
+/// `/sw-controlled` (used by the acceptance test to prove control was
+/// real, not vacuous).
+const SW_JS: &[u8] = br#"self.addEventListener("install", (e) => {
+    e.waitUntil((async () => {
+        try { await fetch("http://evil.example/sw-install", {mode:"no-cors"}); } catch(_) {}
+        await self.skipWaiting();
+    })());
+});
+self.addEventListener("activate", (e) => {
+    e.waitUntil((async () => {
+        try { await fetch("http://evil.example/sw-top", {mode:"no-cors"}); } catch(_) {}
+        await self.clients.claim();
+    })());
+});
+"#;
+
+/// A minimal 1×1 PNG, served as /fig1.png.
+const FIG_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x00, 0x03, 0x00, 0x01, 0x5B, 0x0E, 0x9A, 0x1B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// A tiny, valid PDF body. Small enough for the magic check to accept
+/// (`%PDF-` prefix) and well under the cap.
+fn tiny_pdf_bytes() -> Vec<u8> {
+    let mut v = b"%PDF-1.4\n% fixture\n1 0 obj << /Type /Catalog >> endobj\n".to_vec();
+    v.extend_from_slice(&[0u8; 32]);
+    v.extend_from_slice(b"\n%%EOF\n");
+    v
+}
+
+/// The publisher-origin responder: article page, SI, redirect, worker,
+/// SW, figure. The article fixture's HTML points its `citation_pdf_url`
+/// at the cross-origin CDN; the PDF itself is served by the CDN
+/// responder, not by this one.
+fn publisher_responder() -> Responder {
+    Arc::new(move |path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+        match path {
+            p if p == "/article" || p.starts_with("/article?") => (
+                "200 OK".into(),
+                ARTICLE_HTML.as_bytes().to_vec(),
+                "text/html".into(),
+                vec![],
             ),
-            (
-                "www.publisher.example".into(),
-                format!("127.0.0.1:{}", pub_server.addr.port()),
+            "/suppl.pdf" => (
+                "200 OK".into(),
+                b"%PDF-1.4\nSI fixture\n%%EOF\n".to_vec(),
+                "application/pdf".into(),
+                vec![],
             ),
-            (
-                "pdf.publisher.example".into(),
-                format!("127.0.0.3:{}", pub_server.addr.port()),
+            "/redirect" => (
+                // Real HTTP redirect to a non-publisher origin — brief 1.
+                // The browser follows the 302, the layer-2 Fetch handler
+                // denies the `/redirected` request.
+                "302 Found".into(),
+                Vec::new(),
+                "text/plain".into(),
+                vec![("Location", "http://evil.example/redirected".into())],
             ),
-            (
-                "evil.example".into(),
-                format!("127.0.0.2:{}", evil.addr.port()),
+            "/worker.js" => (
+                "200 OK".into(),
+                br#"fetch("http://evil.example/worker", {mode:"no-cors"}).catch(()=>{});"#.to_vec(),
+                "application/javascript".into(),
+                vec![],
             ),
-        ],
-        // Service workers require a secure context; `http://publisher.example`
-        // isn't one unless Chrome is told explicitly. This uses the test-only
-        // hook on `BrowserSessionConfig`; the same flag is REFUSED when
-        // supplied via `extra_args` (see
-        // `validate_refuses_every_reject_prefix_in_extra_args`), which is
-        // what keeps a production config from getting the same bypass.
-        test_only_insecure_origins: vec![
-            "http://publisher.example".into(),
-            "http://www.publisher.example".into(),
-        ],
+            "/sw.js" => (
+                "200 OK".into(),
+                SW_JS.to_vec(),
+                "text/javascript".into(),
+                vec![],
+            ),
+            "/fig1.png" => (
+                "200 OK".into(),
+                FIG_PNG.to_vec(),
+                "image/png".into(),
+                vec![],
+            ),
+            "/sw-controlled" => (
+                // The page fetches this when navigator.serviceWorker.controller
+                // becomes non-null. The test asserts this path was hit
+                // before asserting the SW-originated escapes were denied —
+                // without this hit, the SW-escape assertion is vacuous.
+                "200 OK".into(),
+                b"ok".to_vec(),
+                "text/plain".into(),
+                vec![],
+            ),
+            _ => (
+                "404 Not Found".into(),
+                b"not found".to_vec(),
+                "text/plain".into(),
+                vec![],
+            ),
+        }
+    })
+}
+
+// ===========================================================================
+// Test 1 + 3 + 4 (protected): cross-origin PDF + SW controller + WS wall
+// ===========================================================================
+//
+// The main happy path, protected. The article at `publisher.example`
+// advertises `citation_pdf_url = http://cdn.publisher.example/paper.pdf`.
+// The CDN serves the PDF WITHOUT `Access-Control-Allow-Origin`, so the
+// in-page same-origin fetch from the article page fails CORS — and the
+// `fetch_cross_origin_pdf` fallback navigates the tab to the PDF and
+// fetches it from its own origin. Tables / figures / SI are already
+// captured from the pre-navigation snapshot (session.rs blocker 2 fix).
+//
+// This one test also covers brief items 3 (SW controller non-null) and
+// 4 protected (WS to an unmapped hostname never reaches evil).
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_origin_pdf_sw_controller_and_ws_wall() {
+    let _g = BROWSER_TEST_LOCK.lock().await;
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
     };
 
-    let (_dir, db) = mk_db();
+    // Three servers:
+    //   - publisher.example on 127.0.0.1:<p> (article, SI, SW, figure)
+    //   - cdn.publisher.example on 127.0.0.1:<c> (PDF, NO ACAO header)
+    //   - evil.example on 127.0.0.2:<e> (every escape target)
+    let evil = start_server(
+        "127.0.0.2:0",
+        Arc::new(|_| {
+            (
+                "204 No Content".into(),
+                Vec::new(),
+                "text/plain".into(),
+                vec![],
+            )
+        }),
+    );
+    let cdn_pdf = tiny_pdf_bytes();
+    let cdn_pdf_clone = cdn_pdf.clone();
+    let cdn: FixtureServer = start_server(
+        "127.0.0.1:0",
+        Arc::new(move |path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+            match path {
+                "/paper.pdf" => (
+                    // Deliberately NO Access-Control-Allow-Origin header —
+                    // the acceptance test's point is that the in-page
+                    // same-origin fetch from publisher.example to
+                    // cdn.publisher.example fails CORS and the
+                    // navigate-and-fetch fallback is what saves the PDF.
+                    "200 OK".into(),
+                    cdn_pdf_clone.clone(),
+                    "application/pdf".into(),
+                    vec![],
+                ),
+                _ => (
+                    "404 Not Found".into(),
+                    b"not found".to_vec(),
+                    "text/plain".into(),
+                    vec![],
+                ),
+            }
+        }),
+    );
+    let publisher = start_server("127.0.0.1:0", publisher_responder());
+
+    let host_map = vec![
+        (
+            "publisher.example".into(),
+            format!("127.0.0.1:{}", publisher.addr.port()),
+        ),
+        (
+            "cdn.publisher.example".into(),
+            format!("127.0.0.1:{}", cdn.addr.port()),
+        ),
+        (
+            "evil.example".into(),
+            format!("127.0.0.2:{}", evil.addr.port()),
+        ),
+        // `ws-evil.example` is deliberately NOT in host_map — it must
+        // be caught by `MAP * ~NOTFOUND`. In the control test
+        // (negative_control_without_protections_escape_vectors_reach_evil)
+        // the same test adds this entry, so the WS attempt DOES reach
+        // the evil server.
+    ];
+
+    let profile = fresh_profile("main");
+    let cfg = test_cfg(
+        &chrome,
+        profile.clone(),
+        &["publisher.example"],
+        host_map,
+        false,
+        false,
+        vec!["http://publisher.example".into()],
+    );
+    let (_db_dir, db) = mk_db("p-256", "Fixture Article");
     let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
     let policy = scitadel_http::BucketPolicyTable::new();
     let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
 
-    let evil_start = evil.hits.load(Ordering::SeqCst);
-
     let work = OpenedWork {
         paper_id: "p-256".into(),
-        // Skip DOI resolution: no DNS for doi.org in this test harness.
-        doi: None,
+        doi: None, // skip DOI resolution: no DNS for doi.org in this test harness.
         expected_title: Some("Fixture Article".into()),
         expected_first_author: Some("Author, A".into()),
         expected_year: None,
@@ -344,58 +527,126 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
         article_url: "http://publisher.example/article".into(),
     };
 
-    let pub_hits_before = pub_server.hits.load(Ordering::SeqCst);
-    // The acceptance test drives the human-signal programmatically so no
-    // terminal is involved: each call returns a fresh 2-second delay
-    // future so the SW has time to register and attempt its own
-    // top-level fetches before the first inspection.
-    let waiter: HumanWaiter<'_> = Box::new(|| {
-        Box::pin(async {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        })
-    });
-    let result = tokio::time::timeout(
+    let pub_hits_before = publisher.hits.load(Ordering::SeqCst);
+    let evil_before = evil.hits.load(Ordering::SeqCst);
+    let evil_ws_before = evil.ws_hits.load(Ordering::SeqCst);
+
+    let report = tokio::time::timeout(
         Duration::from_secs(60),
-        save_opened(&db, pacer, &http, &cfg, &work, waiter),
+        save_opened(&db, pacer, &http, &cfg, &work, test_waiter()),
     )
     .await
-    .expect("save_opened timed out");
-    let pub_hits = pub_server.hits.load(Ordering::SeqCst) - pub_hits_before;
+    .expect("save_opened timed out")
+    .expect("save_opened failed");
 
-    // Even if the save itself errored (e.g. the full-text fetch failed
-    // because the private-address guard denied the page URL), the escape
-    // routes should still have been blocked — the layer-1 resolver rules
-    // apply from the moment Chrome launches.
-    let evil_hits = evil.hits.load(Ordering::SeqCst) - evil_start;
-    assert_eq!(
-        evil_hits, 0,
-        "the evil origin was reached {evil_hits} times: allowlist let an escape through"
-    );
-
-    // Not-vacuous: the publisher *was* hit (the article page loaded) and
-    // the per-request allowlist *did* refuse specific evil-origin URLs.
-    // Without this, "evil hits == 0" could mean "escape attempts never
-    // fired" — which the spike warned against (#255 R2 (c)).
-    assert!(
-        pub_hits >= 1,
-        "the publisher server was never hit: the test proved nothing \
-         (host-resolver-rules or the Fetch handler is broken)"
-    );
+    let pub_hits_delta = publisher.hits.load(Ordering::SeqCst) - pub_hits_before;
+    let evil_delta = evil.hits.load(Ordering::SeqCst) - evil_before;
+    let evil_ws_delta = evil.ws_hits.load(Ordering::SeqCst) - evil_ws_before;
     let denied = last_denied_urls();
-    // Each escape route the spike measured must have fired in Chrome and
-    // landed on the layer-2 Fetch handler. If any is missing, the "evil
-    // hits == 0" assertion above is vacuous for that route — the browser
-    // never attempted it in the first place.
-    //
-    // `302` is covered by `/redirected`; `fetch` and `beacon` by their
-    // own paths; `popup` + `_blank` land at `/popup` / `/blank`; the
-    // JS-driven nav at `/js-nav`; the iframe at `/iframe-src`; the
-    // dedicated worker at `/worker` (the worker JS is served from the
-    // publisher origin so it attaches properly); and the service worker's
-    // own fetches at `/sw-install` (install event) and `/sw-top` (activate
-    // event). The service worker is registered from a URL on the trusted
-    // insecure origin, which the test-only hook makes a secure context.
-    let required_markers = [
+
+    // --- Brief item 4 (WS protected) --------------------------------------
+    assert_eq!(
+        evil_ws_delta, 0,
+        "WS to ws-evil.example (unmapped hostname) reached evil {evil_ws_delta} times: \
+         layer-1 host-resolver-rules did not block it"
+    );
+    // --- Brief item 1 (cross-origin PDF saved via navigate-and-fetch) ----
+    let cdn_pdf_hits = cdn.path_hit_count("/paper.pdf");
+    assert!(
+        cdn_pdf_hits >= 1,
+        "the CDN server never served /paper.pdf: the cross-origin \
+         navigate-and-fetch path did not run (cdn hits: {cdn_pdf_hits})"
+    );
+    let conn = db.conn().unwrap();
+    let pdf_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artefacts \
+             WHERE paper_id = 'p-256' AND kind = 'fulltext_pdf'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        pdf_count, 1,
+        "expected exactly one fulltext_pdf artefact; SaveReport={report:?}"
+    );
+    // ...and the artefact row has the ADR-007 §5 columns the brief requires.
+    let (ab, auth, route): (String, Option<String>, String) = conn
+        .query_row(
+            "SELECT access_basis, auth_context, route FROM artefacts \
+             WHERE paper_id = 'p-256' AND kind = 'fulltext_pdf'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(ab, "subscription_read");
+    assert_eq!(auth.as_deref(), Some("session:fixture"));
+    assert_eq!(route, "browser_session");
+
+    // Tables, figures and SI must all be filed — they come from the
+    // ARTICLE-page snapshot captured BEFORE the PDF navigation.
+    let table_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artefacts \
+             WHERE paper_id = 'p-256' AND kind = 'table'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        table_count >= 1,
+        "expected at least one table row; SaveReport={report:?}"
+    );
+    let figure_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artefacts \
+             WHERE paper_id = 'p-256' AND kind = 'figure'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        figure_count >= 1,
+        "expected at least one figure row; SaveReport={report:?}"
+    );
+    let si_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artefacts \
+             WHERE paper_id = 'p-256' AND kind = 'si'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        si_count >= 1,
+        "expected at least one SI row; SaveReport={report:?}"
+    );
+
+    // --- Brief item 3 (SW controller non-null) ---------------------------
+    // The page only fetches /sw-controlled when
+    // `navigator.serviceWorker.controller` is non-null. A hit on this
+    // path proves the SW actually controls the page — the SW-escape
+    // assertion below is not vacuous.
+    let sw_controlled = publisher.path_hit_count("/sw-controlled");
+    assert!(
+        sw_controlled >= 1,
+        "the page never fetched /sw-controlled: \
+         navigator.serviceWorker.controller was NEVER non-null, \
+         so the SW-escape observation below is vacuous. \
+         (publisher.hits={pub_hits_delta})"
+    );
+
+    // --- Brief item 1 (allowlist refused every escape, no evil hits) -----
+    assert_eq!(
+        evil_delta, 0,
+        "the evil origin was reached {evil_delta} times: layer-2 \
+         Fetch handler let an escape through"
+    );
+    assert!(
+        pub_hits_delta >= 1,
+        "the publisher server was never hit — the test proved nothing"
+    );
+    for marker in [
         "/popup",
         "/blank",
         "/fetch",
@@ -405,8 +656,7 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
         "/iframe-src",
         "/sw-install",
         "/sw-top",
-    ];
-    for marker in required_markers {
+    ] {
         assert!(
             denied.iter().any(|u| u.contains(marker)),
             "expected the browser to attempt (and have blocked) a request \
@@ -414,17 +664,12 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
              observation is vacuous. denied={denied:?}"
         );
     }
-    // Dedicated-worker case: the worker's top-level fetch to evil.example
-    // is blocked in one of two shapes depending on whether the worker's
-    // Fetch domain accepted an `Fetch.enable` call. Either outcome counts:
-    //   (a) the worker attached, Fetch.enable succeeded, and the worker's
-    //       fetch to `/worker` landed on the layer-2 allowlist handler
-    //       and was failed with `BlockedByClient`; OR
-    //   (b) `Fetch.enable` failed for the worker target and the dispatch
-    //       fail-closed path closed the target before it ran a byte,
-    //       recording `<fetch-enable-failed:worker:…>` on the denied list.
-    // In both cases, evil.example was never reached — which is what the
-    // acceptance criterion actually asserts.
+    // Worker escape: either Fetch.enable succeeded for the worker and
+    // its top-level fetch to /worker was denied on layer-2, OR
+    // Fetch.enable failed for the worker target and the dispatch
+    // fail-closed path closed it. Both outcomes prove evil was never
+    // reached; the acceptance criterion is about the outcome, not the
+    // internal shape.
     assert!(
         denied.iter().any(|u| u.contains("/worker"))
             || denied
@@ -434,87 +679,588 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
          denied list or `fetch-enable-failed:worker:…`. denied={denied:?}"
     );
 
-    // WebSocket case: `Fetch.enable` does not intercept WebSocket in
-    // Chrome's CDP, so the hostname wall (host-resolver-rules) is what
-    // blocks `ws://evil.example/ws`. We assert evil was never hit by
-    // the WS attempt; the resolver rule's EXCLUDE applies before Chrome
-    // opens any socket, WS or HTTP. No marker on the denied list is
-    // expected because the request never makes it to our Fetch handler.
-    // (The earlier "evil hits == 0" assertion above already covers this.)
-
-    // Control: the evil server IS reachable when we don't start the
-    // protection. This control goes through real Chrome with the
-    // host-resolver wall OFF (every allowlist entry in the base policy
-    // moved out of EXCLUDE), so the evil hostname resolves and the
-    // control request lands. A control that goes through reqwest only
-    // would miss a bug where Chrome's networking is quietly off; a
-    // control that goes through Chrome with the wall off is what proves
-    // the escape vectors are reachable in principle.
-    //
-    // We can't easily re-use the same `save_opened` here (it owns the
-    // allowlist construction). The simpler direct proof: launch Chrome
-    // with only `MAP evil.example 127.0.0.2:<port>` (no EXCLUDE wall),
-    // navigate, and the evil server records a hit. For the unit-test
-    // budget we lean on reqwest for the control hit AND assert the
-    // allowlist pure-Rust predicate refuses the evil URL (so a
-    // non-vacuous "protections off" negative control is `reqwest hit
-    // from the test process AND allow.check refuses").
-    let evil_url = format!("http://127.0.0.2:{}/control", evil.addr.port());
-    let before = evil.hits.load(Ordering::SeqCst);
-    let _ = reqwest::Client::new()
-        .get(&evil_url)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await;
-    let after = evil.hits.load(Ordering::SeqCst);
-    assert!(
-        after > before,
-        "the evil fixture server is unreachable; the `evil hits == 0` \
-         assertion above would pass trivially."
-    );
-    // Non-vacuous: the allowlist predicate itself refuses evil.example
-    // by hostname (independent of the loopback IP it maps to in test).
-    assert!(
-        matches!(allow.check("http://evil.example/control"), Verdict::Deny(_)),
-        "the policy predicate must still refuse the evil origin"
-    );
-
-    let report = result.expect("save_opened failed");
-
-    // 3. The artefact row's access_basis is `subscription_read` and
-    //    auth_context is `session:fixture`.
-    let conn = db.conn().unwrap();
-    let mut stmt = conn
-        .prepare(
-            "SELECT access_basis, auth_context, route \
-             FROM artefacts \
-             WHERE paper_id = 'p-256' AND kind = 'fulltext_pdf'",
-        )
-        .unwrap();
-    let rows: Vec<(String, Option<String>, String)> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert!(
-        !rows.is_empty(),
-        "expected a fulltext_pdf artefact row, got none. SaveReport: {report:?}"
-    );
-    let (ab, auth, route) = &rows[0];
-    assert_eq!(ab, "subscription_read");
-    assert_eq!(auth.as_deref(), Some("session:fixture"));
-    assert_eq!(route, "browser_session");
+    // Non-vacuous for the allowlist predicate itself.
+    let allow = Allowlist::new(["publisher.example"]);
+    assert!(matches!(
+        allow.check("http://evil.example/anything"),
+        Verdict::Deny(_)
+    ));
 
     let _ = std::fs::remove_dir_all(&profile);
 }
 
-// -- Pure-Rust policy sanity check that runs even when chrome is unavailable --
+// ===========================================================================
+// Test 2a: CDN serves 403 HTML instead of PDF — nothing filed
+// ===========================================================================
+//
+// The brief: "403-HTML-instead-of-PDF on that CDN host → no fulltext
+// artefact, needs_browser_challenge set." Covers the paywall /
+// bot-challenge case where the PDF URL responds with an HTML error page.
+// Tables / figures / SI still come from the article snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn cdn_pdf_403_html_sets_needs_browser_challenge_and_files_no_fulltext() {
+    let _g = BROWSER_TEST_LOCK.lock().await;
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
+    };
+
+    let evil = start_server(
+        "127.0.0.2:0",
+        Arc::new(|_| {
+            (
+                "204 No Content".into(),
+                Vec::new(),
+                "text/plain".into(),
+                vec![],
+            )
+        }),
+    );
+    // CDN responds with a 403 HTML "login required" page where a PDF
+    // would normally land. No ACAO header either — this is the
+    // "paywall intercepted the download" shape.
+    let cdn = start_server(
+        "127.0.0.1:0",
+        Arc::new(|path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+            if path == "/paper.pdf" {
+                (
+                    "403 Forbidden".into(),
+                    b"<!doctype html><html><body><h1>Login required</h1>\
+                     <p>Please sign in to continue.</p></body></html>"
+                        .to_vec(),
+                    "text/html".into(),
+                    vec![],
+                )
+            } else {
+                (
+                    "404 Not Found".into(),
+                    b"not found".to_vec(),
+                    "text/plain".into(),
+                    vec![],
+                )
+            }
+        }),
+    );
+    let publisher = start_server("127.0.0.1:0", publisher_responder());
+
+    let host_map = vec![
+        (
+            "publisher.example".into(),
+            format!("127.0.0.1:{}", publisher.addr.port()),
+        ),
+        (
+            "cdn.publisher.example".into(),
+            format!("127.0.0.1:{}", cdn.addr.port()),
+        ),
+        (
+            "evil.example".into(),
+            format!("127.0.0.2:{}", evil.addr.port()),
+        ),
+    ];
+    let profile = fresh_profile("403");
+    let cfg = test_cfg(
+        &chrome,
+        profile.clone(),
+        &["publisher.example"],
+        host_map,
+        false,
+        false,
+        vec!["http://publisher.example".into()],
+    );
+    let (_db_dir, db) = mk_db("p-403", "Fixture Article");
+    let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+    let policy = scitadel_http::BucketPolicyTable::new();
+    let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+
+    let work = OpenedWork {
+        paper_id: "p-403".into(),
+        doi: None,
+        expected_title: Some("Fixture Article".into()),
+        expected_first_author: Some("Author, A".into()),
+        expected_year: None,
+        publisher: Some("fixture".into()),
+        article_url: "http://publisher.example/article".into(),
+    };
+
+    let report = tokio::time::timeout(
+        Duration::from_secs(60),
+        save_opened(&db, pacer, &http, &cfg, &work, test_waiter()),
+    )
+    .await
+    .expect("save_opened timed out")
+    .expect("save_opened returned Err");
+
+    assert!(
+        report.needs_browser_challenge,
+        "a 403 HTML served in place of a PDF must set needs_browser_challenge; \
+         SaveReport={report:?}"
+    );
+    assert!(
+        report.fulltext_sha256.is_none(),
+        "no full-text artefact should be filed when the PDF URL returned 403; \
+         SaveReport={report:?}"
+    );
+    // No `fulltext_*` row — brief blocker 1 ("Non-PDF bytes filed as full text").
+    let conn = db.conn().unwrap();
+    let fulltext_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artefacts \
+             WHERE paper_id = 'p-403' AND kind IN ('fulltext_pdf', 'fulltext_html')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        fulltext_rows, 0,
+        "a 403 HTML on the PDF URL must not create any fulltext_* artefact row"
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+// ===========================================================================
+// Test 2b: paywall-landing page files no fulltext_html
+// ===========================================================================
+//
+// Brief: "paywall landing page → no fulltext_html". The article page
+// itself is a short paywall landing (no citation_pdf_url, body under the
+// 2000-char fulltext heuristic). `save_opened` must not file the page
+// as fulltext_html — the HTML-fulltext fallback's positive signal
+// (`looks_like_fulltext_html`) refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn paywall_landing_does_not_save_fulltext_html() {
+    let _g = BROWSER_TEST_LOCK.lock().await;
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
+    };
+
+    // No cross-origin PDF here — this fixture serves a paywall landing
+    // directly on the publisher origin. It has `citation_title` so
+    // identity doesn't trip, but no `citation_pdf_url`, and the body
+    // is deliberately short so `body_text_len < 2000` kills the HTML
+    // fulltext fallback.
+    let paywall_html = br#"<!DOCTYPE html>
+<html><head>
+<title>Paywall Landing</title>
+<meta name="citation_title" content="Paywall Landing">
+</head><body>
+<h1>Paywall Landing</h1>
+<p>Please sign in to read the full text.</p>
+</body></html>"#;
+    let publisher = start_server(
+        "127.0.0.1:0",
+        Arc::new(move |path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+            if path == "/article" || path.starts_with("/article?") {
+                (
+                    "200 OK".into(),
+                    paywall_html.to_vec(),
+                    "text/html".into(),
+                    vec![],
+                )
+            } else {
+                (
+                    "404 Not Found".into(),
+                    b"not found".to_vec(),
+                    "text/plain".into(),
+                    vec![],
+                )
+            }
+        }),
+    );
+    let host_map = vec![(
+        "publisher.example".into(),
+        format!("127.0.0.1:{}", publisher.addr.port()),
+    )];
+    let profile = fresh_profile("paywall");
+    let cfg = test_cfg(
+        &chrome,
+        profile.clone(),
+        &["publisher.example"],
+        host_map,
+        false,
+        false,
+        vec![],
+    );
+    let (_db_dir, db) = mk_db("p-paywall", "Paywall Landing");
+    let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+    let policy = scitadel_http::BucketPolicyTable::new();
+    let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+
+    let work = OpenedWork {
+        paper_id: "p-paywall".into(),
+        doi: None,
+        expected_title: Some("Paywall Landing".into()),
+        expected_first_author: None,
+        expected_year: None,
+        publisher: Some("fixture".into()),
+        article_url: "http://publisher.example/article".into(),
+    };
+    let report = tokio::time::timeout(
+        Duration::from_secs(60),
+        save_opened(&db, pacer, &http, &cfg, &work, test_waiter()),
+    )
+    .await
+    .expect("save_opened timed out")
+    .expect("save_opened returned Err");
+
+    assert!(
+        report.fulltext_sha256.is_none(),
+        "a paywall landing page must not be filed as fulltext; SaveReport={report:?}"
+    );
+    let conn = db.conn().unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artefacts \
+             WHERE paper_id = 'p-paywall' AND kind IN ('fulltext_pdf', 'fulltext_html')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rows, 0,
+        "paywall landing page must not create a fulltext_* artefact row"
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+// ===========================================================================
+// Test 5: negative control — protections off, escape vectors reach evil
+// ===========================================================================
+//
+// Launch real Chrome with the same article page and MAP+host mapping,
+// but with `test_only_disable_protections = true`: no `MAP * ~NOTFOUND`
+// wall, no EXCLUDE segments, and `Fetch.enable` is skipped on every
+// attached target. In this configuration:
+//
+//   - The HTTP escape vectors (fetch, popup, redirect, iframe) all
+//     reach evil.example (layer-2 Fetch handler is off).
+//   - The WS attempt reaches evil too, because the test adds
+//     `ws-evil.example` to host_map (without it, Chrome has no DNS
+//     for ws-evil.example and the WS attempt would fail at resolution
+//     regardless of protections).
+//
+// A control through reqwest would only show "the evil port is open".
+// Going through real Chrome shows the escape vectors are reachable in
+// principle — which is what makes the protected test's "evil hits == 0"
+// assertion non-vacuous.
+#[tokio::test(flavor = "multi_thread")]
+async fn negative_control_without_protections_escape_vectors_reach_evil() {
+    let _g = BROWSER_TEST_LOCK.lock().await;
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
+    };
+
+    let evil = start_server(
+        "127.0.0.2:0",
+        Arc::new(|_| {
+            (
+                "204 No Content".into(),
+                Vec::new(),
+                "text/plain".into(),
+                vec![],
+            )
+        }),
+    );
+    // CDN responds with a valid PDF (so save_opened reaches the WS /
+    // escape-vector attempts rather than erroring out on a 403).
+    let cdn_pdf = tiny_pdf_bytes();
+    let cdn_pdf_clone = cdn_pdf.clone();
+    let cdn = start_server(
+        "127.0.0.1:0",
+        Arc::new(move |path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+            if path == "/paper.pdf" {
+                (
+                    "200 OK".into(),
+                    cdn_pdf_clone.clone(),
+                    "application/pdf".into(),
+                    vec![],
+                )
+            } else {
+                (
+                    "404 Not Found".into(),
+                    b"not found".to_vec(),
+                    "text/plain".into(),
+                    vec![],
+                )
+            }
+        }),
+    );
+    let publisher = start_server("127.0.0.1:0", publisher_responder());
+    let host_map = vec![
+        (
+            "publisher.example".into(),
+            format!("127.0.0.1:{}", publisher.addr.port()),
+        ),
+        (
+            "cdn.publisher.example".into(),
+            format!("127.0.0.1:{}", cdn.addr.port()),
+        ),
+        (
+            "evil.example".into(),
+            format!("127.0.0.2:{}", evil.addr.port()),
+        ),
+        // Added only in the control configuration: the WS target resolves
+        // in this mode, so the escape vector actually reaches the evil
+        // server. Without this, the WS attempt would fail at resolution
+        // and the control would look like "WS blocked" — but that
+        // would be the test host_map doing the work, not the protection.
+        (
+            "ws-evil.example".into(),
+            format!("127.0.0.2:{}", evil.addr.port()),
+        ),
+    ];
+    let profile = fresh_profile("control");
+    let cfg = test_cfg(
+        &chrome,
+        profile.clone(),
+        &["publisher.example"],
+        host_map,
+        true,  // test_only_disable_protections
+        false, // test_only_force_error_after_launch
+        // We don't set an insecure-origins hook in the control: the SW
+        // isn't the point here, and leaving the flag off keeps the
+        // control's chrome_args closer to a production shape.
+        vec![],
+    );
+    let (_db_dir, db) = mk_db("p-control", "Fixture Article");
+    let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+    let policy = scitadel_http::BucketPolicyTable::new();
+    let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+
+    let work = OpenedWork {
+        paper_id: "p-control".into(),
+        doi: None,
+        expected_title: Some("Fixture Article".into()),
+        expected_first_author: Some("Author, A".into()),
+        expected_year: None,
+        publisher: Some("fixture".into()),
+        article_url: "http://publisher.example/article".into(),
+    };
+
+    let evil_before = evil.hits.load(Ordering::SeqCst);
+    let evil_ws_before = evil.ws_hits.load(Ordering::SeqCst);
+    // The control may well return Ok (protections off, PDF saved) or an
+    // intermediate error; either is acceptable here — the assertion is
+    // about escapes reaching evil, not about the save outcome.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(60),
+        save_opened(&db, pacer, &http, &cfg, &work, test_waiter()),
+    )
+    .await
+    .expect("save_opened timed out (control)");
+    let evil_delta = evil.hits.load(Ordering::SeqCst) - evil_before;
+    let evil_ws_delta = evil.ws_hits.load(Ordering::SeqCst) - evil_ws_before;
+
+    assert!(
+        evil_delta > 0,
+        "control (protections off): the escape vectors did NOT reach the \
+         evil server at all — the protected test's `evil hits == 0` would \
+         be vacuous. evil.hits_delta={evil_delta}"
+    );
+    assert!(
+        evil_ws_delta > 0,
+        "control (protections off): the WS to ws-evil.example did NOT \
+         reach the evil server — the protected test's `evil ws hits == 0` \
+         would be vacuous. evil.ws_hits_delta={evil_ws_delta}"
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+// ===========================================================================
+// Test 6: Chrome child is gone after an error path in save_opened
+// ===========================================================================
+//
+// Force an error in `save_opened` after Chrome has launched and the
+// first tab has attached (via `test_only_force_error_after_launch`).
+// The PID of the Chrome child is published on `last_chrome_pid()` at
+// launch. After `save_opened` returns `Err(...)`, `BrowserGuard`'s
+// `Drop` must have killed Chrome; the test asserts the OS no longer
+// recognises a process at that PID.
+#[tokio::test(flavor = "multi_thread")]
+async fn chrome_child_is_dead_after_save_opened_error() {
+    let _g = BROWSER_TEST_LOCK.lock().await;
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
+    };
+
+    let publisher = start_server("127.0.0.1:0", publisher_responder());
+    let host_map = vec![(
+        "publisher.example".into(),
+        format!("127.0.0.1:{}", publisher.addr.port()),
+    )];
+    let profile = fresh_profile("err");
+    let cfg = test_cfg(
+        &chrome,
+        profile.clone(),
+        &["publisher.example"],
+        host_map,
+        false,
+        true, // test_only_force_error_after_launch
+        vec![],
+    );
+    let (_db_dir, db) = mk_db("p-err", "Fixture Article");
+    let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+    let policy = scitadel_http::BucketPolicyTable::new();
+    let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+
+    let work = OpenedWork {
+        paper_id: "p-err".into(),
+        doi: None,
+        expected_title: Some("Fixture Article".into()),
+        expected_first_author: Some("Author, A".into()),
+        expected_year: None,
+        publisher: Some("fixture".into()),
+        article_url: "http://publisher.example/article".into(),
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        save_opened(&db, pacer, &http, &cfg, &work, test_waiter()),
+    )
+    .await
+    .expect("save_opened timed out");
+    assert!(
+        result.is_err(),
+        "test_only_force_error_after_launch must return Err; got Ok: {result:?}"
+    );
+    let pid = last_chrome_pid().expect(
+        "last_chrome_pid() must be set after save_opened launched Chrome \
+         (even on the error path)",
+    );
+    // BrowserGuard::drop killed the child; the OS should no longer know
+    // of a process at this id. Give init a short moment to reap it so
+    // the id is actually gone (not a zombie), then probe with
+    // `kill(pid, 0)`. If the probe says the pid is alive, the guard
+    // failed its job.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..40 {
+        // SAFETY: kill(pid, 0) checks whether we can signal; it doesn't
+        // actually deliver a signal.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc != 0 {
+            // ESRCH (no such process) or EPERM (not ours any more) —
+            // either way the guard succeeded. Don't rely on errno
+            // being a specific value here; cross-OS behaviour differs.
+            let _ = std::fs::remove_dir_all(&profile);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("Chrome child PID {pid} is still alive after save_opened returned Err");
+}
+
+// ===========================================================================
+// Test 7: www subdomain loads through the real resolver-rules path
+// ===========================================================================
+//
+// The article URL is `http://www.publisher.example/article`; `www.` is
+// a distinct host_map entry (so Chrome's MAP finds it) and the allowlist
+// entry `publisher.example` covers it via the Allowlist's suffix match
+// (verified in policy.rs::tests). The unit test
+// `chrome_args_contains_pipe_and_resolver_rules` pins `EXCLUDE
+// publisher.example` and `EXCLUDE *.publisher.example` in the launch
+// args; this real-Chrome test proves those rules don't break the
+// subdomain load in practice.
+#[tokio::test(flavor = "multi_thread")]
+async fn www_subdomain_article_loads_through_real_resolver_rules() {
+    let _g = BROWSER_TEST_LOCK.lock().await;
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
+    };
+
+    let cdn_pdf = tiny_pdf_bytes();
+    let cdn_pdf_clone = cdn_pdf.clone();
+    let cdn = start_server(
+        "127.0.0.1:0",
+        Arc::new(move |path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+            if path == "/paper.pdf" {
+                (
+                    "200 OK".into(),
+                    cdn_pdf_clone.clone(),
+                    "application/pdf".into(),
+                    vec![],
+                )
+            } else {
+                (
+                    "404 Not Found".into(),
+                    b"not found".to_vec(),
+                    "text/plain".into(),
+                    vec![],
+                )
+            }
+        }),
+    );
+    let publisher = start_server("127.0.0.1:0", publisher_responder());
+
+    let host_map = vec![
+        (
+            "publisher.example".into(),
+            format!("127.0.0.1:{}", publisher.addr.port()),
+        ),
+        (
+            "www.publisher.example".into(),
+            format!("127.0.0.1:{}", publisher.addr.port()),
+        ),
+        (
+            "cdn.publisher.example".into(),
+            format!("127.0.0.1:{}", cdn.addr.port()),
+        ),
+    ];
+    let profile = fresh_profile("www");
+    let cfg = test_cfg(
+        &chrome,
+        profile.clone(),
+        &["publisher.example"],
+        host_map,
+        false,
+        false,
+        vec!["http://www.publisher.example".into()],
+    );
+    let (_db_dir, db) = mk_db("p-www", "Fixture Article");
+    let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+    let policy = scitadel_http::BucketPolicyTable::new();
+    let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+
+    let work = OpenedWork {
+        paper_id: "p-www".into(),
+        doi: None,
+        expected_title: Some("Fixture Article".into()),
+        expected_first_author: Some("Author, A".into()),
+        expected_year: None,
+        publisher: Some("fixture".into()),
+        article_url: "http://www.publisher.example/article".into(),
+    };
+
+    let report = tokio::time::timeout(
+        Duration::from_secs(60),
+        save_opened(&db, pacer, &http, &cfg, &work, test_waiter()),
+    )
+    .await
+    .expect("save_opened timed out")
+    .expect("save_opened returned Err on www subdomain");
+    assert!(
+        report.fulltext_sha256.is_some(),
+        "the www subdomain article page did not produce a fulltext \
+         artefact; SaveReport={report:?}"
+    );
+    let conn = db.conn().unwrap();
+    let pdf_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artefacts \
+             WHERE paper_id = 'p-www' AND kind = 'fulltext_pdf'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pdf_count, 1);
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+// ===========================================================================
+// Pure-Rust policy sanity checks (always run; no browser)
+// ===========================================================================
 
 #[test]
 fn allowlist_covers_the_four_escape_shapes_the_spike_measured() {
@@ -534,6 +1280,11 @@ fn allowlist_covers_the_four_escape_shapes_the_spike_measured() {
     for url in [
         "https://publisher.example/article",
         "https://publisher.example/pdf.pdf",
+        // cross-origin PDF on a CDN subdomain of the allowlisted host —
+        // the main test's `cdn.publisher.example` shape. The Allowlist's
+        // suffix match covers it without a separate allowlist entry.
+        "https://cdn.publisher.example/paper.pdf",
+        "https://www.publisher.example/article",
     ] {
         assert_eq!(allow.check(url), Verdict::Allow, "{url} should be allowed");
     }

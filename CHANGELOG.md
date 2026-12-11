@@ -82,16 +82,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the shared SQLite ledger (one ledger process-wide, ADR-007 §4).
   - Acceptance tests at
     `crates/scitadel-adapters/tests/browser_session.rs` (gated on
-    `SCITADEL_TEST_CHROME`) serve a service worker from the fixture
-    publisher origin (rendered secure via a test-only
-    `--unsafely-treat-insecure-origin-as-secure` hook unreachable
-    from `extra_args`) and assert every escape route — HTTP 302
-    redirect, JS-driven nav, iframe, popup, `target=_blank`, fetch,
-    beacon, dedicated worker, service worker install-time fetch,
-    service worker top-level fetch — reached the browser and was
-    denied by the allowlist. A control request verifies the evil
-    fixture server IS reachable when unprotected, so silence never
-    reads as pass.
+    `SCITADEL_TEST_CHROME`) cover the full #256 brief against a real
+    Chrome: (1) a cross-origin PDF on a CDN subdomain that serves
+    **without `Access-Control-Allow-Origin`** is still saved — the
+    in-page same-origin fetch fails CORS, the navigate-and-fetch
+    fallback runs, and tables / figure refs / SI from the article
+    page are saved too; (2) a 403 HTML served in place of the PDF
+    sets `needs_browser_challenge` and files no fulltext artefact,
+    and a paywall landing page produces no `fulltext_html` row; (3)
+    the service worker is confirmed to actually control the page
+    (`navigator.serviceWorker.controller` non-null, observed by a
+    publisher-origin fetch to `/sw-controlled` that only runs on a
+    `controllerchange` with the controller set) **before** the SW's
+    own fetches to `http://evil.example` are asserted denied; (4) a
+    WebSocket to a hostname not in `host_map` is caught by the
+    layer-1 `MAP * ~NOTFOUND` wall and never reaches the evil server
+    — the fixture's WS counter proves it, and the control (5) with
+    `test_only_disable_protections` goes through the **same real
+    Chrome** without either protection layer and the same escape
+    vectors (HTTP + WS) do reach evil; (6) Chrome's child PID is
+    read through a new `last_chrome_pid()` accessor after a forced
+    error path (`test_only_force_error_after_launch`) and probed
+    with `kill(pid, 0)` to confirm `BrowserGuard::drop` killed the
+    child; (7) a `www.publisher.example` subdomain article loads and
+    saves end-to-end, pinning the MAP+EXCLUDE resolver-rules
+    semantics the pure-Rust unit test
+    `chrome_args_contains_pipe_and_resolver_rules` describes.
 
 - **OpenAlex title-aware search + DOI → metadata lookup**
   ([#210](https://github.com/vig-os/scitadel/issues/210)). Two additions

@@ -26,6 +26,6 @@ pub mod session;
 
 pub use policy::{Allowlist, DenyReason, Verdict, host_resolver_rules};
 pub use session::{
-    BrowserSessionConfig, HumanSignal, HumanWaiter, OpenedWork, SaveReport, last_denied_urls,
-    save_opened,
+    BrowserSessionConfig, HumanSignal, HumanWaiter, OpenedWork, SaveReport, last_chrome_pid,
+    last_denied_urls, save_opened,
 };

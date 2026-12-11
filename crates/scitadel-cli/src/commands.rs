@@ -3585,6 +3585,8 @@ fn load_browser_session_config_at(
         // Never populated from the human-edited config: the field exists
         // for the acceptance test only. See the field's doc comment.
         test_only_insecure_origins: Vec::new(),
+        test_only_disable_protections: false,
+        test_only_force_error_after_launch: false,
     })
 }
 
