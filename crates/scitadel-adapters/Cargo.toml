@@ -26,6 +26,16 @@ contract-tests = []
 # this feature is enabled and a human invokes `scitadel acquire browser`.
 browser-session = ["dep:chromiumoxide_cdp", "dep:chromiumoxide_types", "dep:base64"]
 
+# Round-5 blocker 5: integration-test hooks that would subvert S4's
+# safety if reachable from production — overriding the Handle API
+# endpoint, disabling the allowlist wall, forcing a failure after
+# launch. Gated behind a cargo feature that no production crate turns
+# on (the CLI crate's `browser-session` does NOT enable it), so the
+# fields and setters simply do not exist in a shipped binary. The
+# real-Chrome acceptance tests set `required-features =
+# ["browser-session", "browser-session-test-hooks"]`.
+browser-session-test-hooks = ["browser-session"]
+
 [dependencies]
 scitadel-core = { path = "../scitadel-core", version = "0.8.0" } # x-release-please-version
 scitadel-db = { path = "../scitadel-db", version = "0.8.0" } # x-release-please-version # ADR-007 §1: artefact + blob writes for the flat-layout importer and the download chain's dual-write
@@ -75,3 +85,11 @@ insta = { workspace = true }
 
 [lints]
 workspace = true
+
+# Integration tests that drive a real Chrome use the test-hooks feature
+# (`BrowserSessionConfig.test_only_*`, `set_handle_api_base_for_tests`).
+# `required-features` makes `cargo test` include the test only when the
+# feature is on; without it the file compiles out via its own cfg gate.
+[[test]]
+name = "browser_session"
+required-features = ["browser-session-test-hooks"]

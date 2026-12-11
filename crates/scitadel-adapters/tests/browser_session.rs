@@ -45,7 +45,7 @@
 //! `last_chrome_pid`), so this module serialises them under
 //! `BROWSER_TEST_LOCK`.
 
-#![cfg(feature = "browser-session")]
+#![cfg(all(feature = "browser-session", feature = "browser-session-test-hooks"))]
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -525,6 +525,7 @@ async fn cross_origin_pdf_sw_controller_and_ws_wall() {
         expected_year: None,
         publisher: Some("fixture".into()),
         article_url: "http://publisher.example/article".into(),
+        pre_resolved_handle_urls: vec![],
     };
 
     let pub_hits_before = publisher.hits.load(Ordering::SeqCst);
@@ -780,6 +781,7 @@ async fn cdn_pdf_403_html_sets_needs_browser_challenge_and_files_no_fulltext() {
         expected_year: None,
         publisher: Some("fixture".into()),
         article_url: "http://publisher.example/article".into(),
+        pre_resolved_handle_urls: vec![],
     };
 
     let report = tokio::time::timeout(
@@ -894,6 +896,7 @@ async fn paywall_landing_does_not_save_fulltext_html() {
         expected_year: None,
         publisher: Some("fixture".into()),
         article_url: "http://publisher.example/article".into(),
+        pre_resolved_handle_urls: vec![],
     };
     let report = tokio::time::timeout(
         Duration::from_secs(60),
@@ -1036,6 +1039,7 @@ async fn negative_control_without_protections_escape_vectors_reach_evil() {
         expected_year: None,
         publisher: Some("fixture".into()),
         article_url: "http://publisher.example/article".into(),
+        pre_resolved_handle_urls: vec![],
     };
 
     let evil_before = evil.hits.load(Ordering::SeqCst);
@@ -1113,6 +1117,7 @@ async fn chrome_child_is_dead_after_save_opened_error() {
         expected_year: None,
         publisher: Some("fixture".into()),
         article_url: "http://publisher.example/article".into(),
+        pre_resolved_handle_urls: vec![],
     };
     let result = tokio::time::timeout(
         Duration::from_secs(60),
@@ -1231,6 +1236,7 @@ async fn www_subdomain_article_loads_through_real_resolver_rules() {
         expected_year: None,
         publisher: Some("fixture".into()),
         article_url: "http://www.publisher.example/article".into(),
+        pre_resolved_handle_urls: vec![],
     };
 
     let report = tokio::time::timeout(

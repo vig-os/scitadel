@@ -91,7 +91,7 @@ impl Cdp {
     ///
     /// Returns the `Cdp` handle and an event stream the caller dispatches
     /// against.
-    pub fn launch(
+    pub(crate) fn launch(
         chrome: &str,
         args: &[String],
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Event>), AdapterError> {

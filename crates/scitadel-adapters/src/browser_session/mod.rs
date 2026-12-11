@@ -26,6 +26,9 @@ pub mod session;
 
 pub use policy::{Allowlist, DenyReason, Verdict, host_resolver_rules};
 pub use session::{
-    BrowserSessionConfig, HumanSignal, HumanWaiter, OpenedWork, SaveReport, last_chrome_pid,
-    last_denied_urls, save_opened,
+    BrowserSessionConfig, HumanSignal, HumanWaiter, OpenedWork, SaveReport,
+    resolve_doi_handle_urls, save_opened,
 };
+
+#[cfg(feature = "browser-session-test-hooks")]
+pub use session::{last_chrome_pid, last_denied_urls, set_handle_api_base_for_tests};

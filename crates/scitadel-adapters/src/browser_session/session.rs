@@ -114,45 +114,58 @@ pub struct BrowserSessionConfig {
     pub host_map: Vec<(String, String)>,
     /// Test-only hook: origins to pass through
     /// `--unsafely-treat-insecure-origin-as-secure=…` so Chrome lets
-    /// service workers register from them. Production use is REFUSED by
-    /// the reject-prefix check against `extra_args`; this field lives
-    /// alongside so the acceptance test can exercise service-worker code
-    /// paths without the human-config surface being able to do the same.
+    /// service workers register from them.
     ///
-    /// Only the acceptance test in `tests/browser_session.rs` populates
-    /// this. The CLI's `load_browser_session_config` leaves it empty and
-    /// no config.toml key reads into it.
+    /// Feature-gated behind `browser-session-test-hooks`; the field
+    /// simply does not exist in a production build of this crate. A
+    /// `doc_test_compile_fail` check in the test suite proves the
+    /// field is unreachable without the feature.
+    #[cfg(feature = "browser-session-test-hooks")]
     pub test_only_insecure_origins: Vec<String>,
     /// Test-only hook: when true, the launch builds a Chrome command line
-    /// WITHOUT the layer-1 `MAP * ~NOTFOUND` wall (so every host_map
-    /// entry still applies, but nothing catches unmapped hostnames) AND
-    /// the dispatch skips `Fetch.enable` on every attached target (so
-    /// the layer-2 allowlist check never fires). This is the *control*
-    /// configuration for the negative-control acceptance test: the same
-    /// article page is loaded through the same real Chrome, without
-    /// either protection layer, and the escape vectors (fetch, popup,
-    /// redirect, WebSocket) are observed actually reaching the evil
-    /// server. A control that goes through reqwest would miss a bug
-    /// where Chrome's networking is quietly off; a control through real
-    /// Chrome with protections off proves the escape vectors are
-    /// reachable in principle.
-    ///
-    /// Unreachable from user config: the CLI's `load_browser_session_config`
-    /// leaves it false and no config.toml key reads into it.
+    /// WITHOUT the layer-1 `MAP * ~NOTFOUND` wall and skips `Fetch.enable`
+    /// on every attached target. Feature-gated behind
+    /// `browser-session-test-hooks`; see [`Self::test_only_insecure_origins`].
+    #[cfg(feature = "browser-session-test-hooks")]
     pub test_only_disable_protections: bool,
     /// Test-only hook: when true, `save_opened` returns `Err(...)` after
-    /// Chrome is launched and the first tab has been attached — before
-    /// the first human-wait call. The acceptance test uses this to prove
-    /// that `BrowserGuard`'s `Drop` kills Chrome on an error exit path
-    /// (test 6: Chrome is gone after an error).
-    ///
-    /// Unreachable from user config: the CLI's `load_browser_session_config`
-    /// leaves it false and no config.toml key reads into it.
+    /// Chrome is launched. Feature-gated behind
+    /// `browser-session-test-hooks`.
+    #[cfg(feature = "browser-session-test-hooks")]
     pub test_only_force_error_after_launch: bool,
 }
 
+/// Test-only accessor for the disable-protections flag; always false
+/// when the test-hooks feature is off.
+#[cfg(feature = "browser-session-test-hooks")]
+fn cfg_disable_protections(cfg: &BrowserSessionConfig) -> bool {
+    cfg.test_only_disable_protections
+}
+#[cfg(not(feature = "browser-session-test-hooks"))]
+fn cfg_disable_protections(_cfg: &BrowserSessionConfig) -> bool {
+    false
+}
+
+#[cfg(feature = "browser-session-test-hooks")]
+fn cfg_force_error_after_launch(cfg: &BrowserSessionConfig) -> bool {
+    cfg.test_only_force_error_after_launch
+}
+#[cfg(not(feature = "browser-session-test-hooks"))]
+fn cfg_force_error_after_launch(_cfg: &BrowserSessionConfig) -> bool {
+    false
+}
+
+#[cfg(feature = "browser-session-test-hooks")]
+fn cfg_insecure_origins(cfg: &BrowserSessionConfig) -> &[String] {
+    &cfg.test_only_insecure_origins
+}
+#[cfg(not(feature = "browser-session-test-hooks"))]
+fn cfg_insecure_origins(_cfg: &BrowserSessionConfig) -> &[String] {
+    &[]
+}
+
 /// The queued work the human is about to open.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OpenedWork {
     pub paper_id: String,
     pub doi: Option<String>,
@@ -165,6 +178,13 @@ pub struct OpenedWork {
     /// Initial URL to navigate the tab to. Must pass the allowlist, and is
     /// re-checked after the human closes any redirect chain.
     pub article_url: String,
+    /// Handle API URL targets already resolved by the caller. When
+    /// non-empty, `save_opened` skips the Handle API call and uses these
+    /// values for the allowlist check — avoiding a second call to doi.org
+    /// in the common CLI flow where `acquire_browser` resolved the DOI
+    /// already for the `--url`/bucket comparison. (Round-5 blocker 2:
+    /// resolve the DOI ONCE per work and reuse the result.)
+    pub pre_resolved_handle_urls: Vec<String>,
 }
 
 /// What a save produced.
@@ -316,8 +336,29 @@ pub async fn save_opened(
     reset_last_denied();
 
     // ---- Pre-launch DOI resolution, under the pacer ----
+    // Fail-closed: a DOI whose handle has no URL entries, or whose URL
+    // targets are not all on the allowlist, refuses the save. See
+    // `resolve_doi_handle_urls` for why "no URL entries" is an error.
+    //
+    // If the caller already resolved the DOI (the CLI's `acquire_browser`
+    // resolves it once for the --url/bucket comparison), it passes the
+    // targets through `OpenedWork.pre_resolved_handle_urls`; we honour
+    // those instead of hitting the Handle API a second time.
     if let Some(doi) = work.doi.as_deref() {
-        resolve_doi_through_handle(http, doi, allow).await?;
+        let targets = if work.pre_resolved_handle_urls.is_empty() {
+            ensure_doi_targets_allowlisted(http, doi, allow).await?
+        } else {
+            for t in &work.pre_resolved_handle_urls {
+                if allow.check(t) != Verdict::Allow {
+                    return Err(AdapterError::Validation(format!(
+                        "DOI {doi} resolves to {}, which is not on the allowlist",
+                        redact_url(t)
+                    )));
+                }
+            }
+            work.pre_resolved_handle_urls.clone()
+        };
+        tracing::debug!(doi, target_count = targets.len(), "handle URLs resolved");
     }
     // The `article_url` itself must be on the allowlist (layer 2's first use).
     match allow.check(&work.article_url) {
@@ -376,7 +417,7 @@ pub async fn save_opened(
     // Dispatch events in a task.
     let state = Arc::new(PolicyState::new(
         allow.clone(),
-        config.test_only_disable_protections,
+        cfg_disable_protections(config),
     ));
     spawn_dispatch(cdp.clone(), state.clone(), ev_rx);
 
@@ -392,8 +433,8 @@ pub async fn save_opened(
 
     // Test-only hook: return an error AFTER Chrome launched and the first
     // tab attached. The acceptance test uses this to prove `BrowserGuard`
-    // kills Chrome on an error exit path (test 6).
-    if config.test_only_force_error_after_launch {
+    // kills Chrome on an error exit path (test 6). Feature-gated.
+    if cfg_force_error_after_launch(config) {
         return Err(AdapterError::Other(
             "test_only_force_error_after_launch tripped (test 6)".into(),
         ));
@@ -752,7 +793,7 @@ fn chrome_args(config: &BrowserSessionConfig) -> Vec<String> {
         .iter()
         .map(|(host, repl)| format!("MAP {host} {repl}"))
         .collect();
-    if config.test_only_disable_protections {
+    if cfg_disable_protections(config) {
         // Control configuration: keep the explicit MAP entries (so the
         // fixture hostnames resolve) but omit the `MAP * ~NOTFOUND`
         // wall and the EXCLUDE segments. This is what makes the
@@ -786,10 +827,11 @@ fn chrome_args(config: &BrowserSessionConfig) -> Vec<String> {
     // so service workers can register from the fixture origin. This bypass
     // is not available via user `extra_args` (those are checked against
     // EXTRA_ARGS_REJECT_PREFIXES which refuses `--unsafely-*`).
-    if !config.test_only_insecure_origins.is_empty() {
+    let insecure = cfg_insecure_origins(config);
+    if !insecure.is_empty() {
         args.push(format!(
             "--unsafely-treat-insecure-origin-as-secure={}",
-            config.test_only_insecure_origins.join(",")
+            insecure.join(",")
         ));
     }
     args.extend(config.extra_args.iter().cloned());
@@ -855,21 +897,24 @@ impl PolicyState {
     }
 }
 
-/// Test-only accessor: the list of URLs the last [`save_opened`] denied by
-/// the allowlist. Written at the end of [`save_opened`] into a shared slot
-/// so the acceptance test can confirm Chrome actually attempted each escape
-/// vector and the policy blocked it (not vacuous: a page that never fires
-/// the escapes would leave this empty).
+/// Test-only accessor: the list of URLs the last [`save_opened`] denied
+/// by the allowlist, redacted to origin+path (no query strings). Gated
+/// behind the `browser-session-test-hooks` feature; the symbol does not
+/// exist in a production build.
+#[cfg(feature = "browser-session-test-hooks")]
 #[must_use]
 pub fn last_denied_urls() -> Vec<String> {
-    LAST_DENIED.lock().unwrap().clone()
+    LAST_DENIED
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|u| redact_url(u))
+        .collect()
 }
 
 /// Test-only accessor: the PID of the Chrome child the last [`save_opened`]
-/// launched. `None` until `save_opened` has launched Chrome at least once
-/// in this process. The acceptance test for "Chrome is gone after an error"
-/// reads this AFTER a failed `save_opened` and asserts the OS no longer
-/// recognises a process at that id (fail-closed via `BrowserGuard::drop`).
+/// launched. Gated behind `browser-session-test-hooks`.
+#[cfg(feature = "browser-session-test-hooks")]
 #[must_use]
 pub fn last_chrome_pid() -> Option<u32> {
     *LAST_CHROME_PID.lock().unwrap()
@@ -1596,11 +1641,17 @@ fn save_figure_refs(
     Ok(count)
 }
 
-async fn resolve_doi_through_handle(
+/// Resolve a DOI through the Handle API, returning every `URL` target the
+/// handle lists.
+///
+/// **Fail-closed**: a handle with no URL entries, a transport error, or an
+/// unparseable JSON body all return `Err`. ADR-007 §5 anchors the publisher
+/// origin to the DOI's resolution, so "no target" must refuse the save —
+/// not silently skip. This was round-5 blocker 2.
+pub async fn resolve_doi_handle_urls(
     http: &scitadel_http::PacedClient,
     doi: &str,
-    allow: &Allowlist,
-) -> Result<(), AdapterError> {
+) -> Result<Vec<String>, AdapterError> {
     // Percent-encode the DOI so slashes and other reserved characters in
     // the suffix (DOIs look like `10.1234/foo bar`) don't break the URL.
     let encoded: String = doi
@@ -1618,7 +1669,8 @@ async fn resolve_doi_through_handle(
             }
         })
         .collect();
-    let url = format!("https://doi.org/api/handles/{encoded}");
+    let base = handle_api_base();
+    let url = format!("{base}/{encoded}");
     let response = http
         .get(
             url::Url::parse(&url).map_err(|e| AdapterError::Validation(e.to_string()))?,
@@ -1626,28 +1678,89 @@ async fn resolve_doi_through_handle(
             scitadel_http::SafeHeaders::default(),
         )
         .await
-        .map_err(AdapterError::Paced)?;
+        .map_err(|e| {
+            AdapterError::Validation(format!(
+                "DOI {doi} could not be resolved through the Handle API: {e}"
+            ))
+        })?;
     let body = response.bytes().await.map_err(AdapterError::Paced)?;
-    let v: Value = serde_json::from_slice(&body).map_err(AdapterError::Json)?;
+    let v: Value = serde_json::from_slice(&body).map_err(|e| {
+        AdapterError::Validation(format!(
+            "DOI {doi} Handle API response was not valid JSON: {e}"
+        ))
+    })?;
     let values = v
         .get("values")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    for entry in &values {
-        if entry.get("type").and_then(Value::as_str) != Some("URL") {
-            continue;
-        }
-        if let Some(target) = entry.pointer("/data/value").and_then(Value::as_str)
-            && allow.check(target) != Verdict::Allow
-        {
+    let targets: Vec<String> = values
+        .iter()
+        .filter(|e| e.get("type").and_then(Value::as_str) == Some("URL"))
+        .filter_map(|e| {
+            e.pointer("/data/value")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    if targets.is_empty() {
+        return Err(AdapterError::Validation(format!(
+            "DOI {doi} has no `URL` entries in the Handle API — the browser \
+             route refuses rather than relying on an unanchored URL. Either \
+             correct the paper's DOI, or queue it through a non-browser route."
+        )));
+    }
+    Ok(targets)
+}
+
+/// Check that **every** `URL` target of a DOI handle lands on the allowlist.
+/// A single off-allowlist target refuses the save.
+async fn ensure_doi_targets_allowlisted(
+    http: &scitadel_http::PacedClient,
+    doi: &str,
+    allow: &Allowlist,
+) -> Result<Vec<String>, AdapterError> {
+    let targets = resolve_doi_handle_urls(http, doi).await?;
+    for t in &targets {
+        if allow.check(t) != Verdict::Allow {
             return Err(AdapterError::Validation(format!(
                 "DOI {doi} resolves to {}, which is not on the allowlist",
-                redact_url(target)
+                redact_url(t)
             )));
         }
     }
-    Ok(())
+    Ok(targets)
+}
+
+/// Current Handle API base URL. In production this is the fixed
+/// `https://doi.org/api/handles` endpoint; the `browser-session-test-hooks`
+/// feature lets tests override it via [`set_handle_api_base_for_tests`] so
+/// the CLI end-to-end test can point the resolver at a local fixture
+/// without reaching for an env var or user config (ADR-007 §5: browser
+/// settings come from the human-edited config file only).
+#[cfg(not(feature = "browser-session-test-hooks"))]
+fn handle_api_base() -> String {
+    "https://doi.org/api/handles".to_string()
+}
+
+#[cfg(feature = "browser-session-test-hooks")]
+fn handle_api_base() -> String {
+    HANDLE_API_BASE
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| "https://doi.org/api/handles".to_string())
+}
+
+#[cfg(feature = "browser-session-test-hooks")]
+static HANDLE_API_BASE: std::sync::LazyLock<std::sync::Mutex<Option<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Point the Handle API resolver at a local fixture server. Test-hooks
+/// feature only; production builds cannot call this.
+#[cfg(feature = "browser-session-test-hooks")]
+pub fn set_handle_api_base_for_tests(base: Option<String>) {
+    *HANDLE_API_BASE.lock().unwrap() = base;
 }
 
 // ---- Tiny utilities ----
@@ -1703,7 +1816,7 @@ fn write_blob(abs: &std::path::Path, bytes: &[u8]) -> Result<(), AdapterError> {
     std::fs::write(abs, bytes).map_err(|e| AdapterError::Io(e.to_string()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "browser-session-test-hooks"))]
 mod tests {
     use super::*;
 

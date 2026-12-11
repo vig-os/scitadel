@@ -253,34 +253,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Tier-4 browser-session route now files the full-text PDF end to
-  end** ([#256](https://github.com/vig-os/scitadel/issues/256)). Three
-  bugs blocked the acceptance test the first time around:
-  - `chrome_args` combined `MAP <host> <replacement>` entries from
-    `host_map` with the base allowlist's `EXCLUDE <host>`, and
-    Chrome's resolver-rules engine iterates *all* rules — the
-    EXCLUDE overrode the MAP and the test's `publisher.example`
-    never resolved to the fixture port. The builder now suppresses
-    `EXCLUDE` for any host that already has a specific `MAP` entry.
-  - `inspect_page` returned `citation_pdf_url` exactly as the meta
-    tag spelled it, so a relative URL like `/paper.pdf` fell out as
-    `UnsupportedScheme("")` in the allowlist check and the PDF was
-    never saved. The in-page helper now resolves the URL against
-    `location.href` before handing it back.
-  - The post-fetch identity check conflated `unverified` with
-    `mismatch` and ran *after* the save, so a mismatch could leave
-    an artefact on disk and `unverified` looked like a block.
-    ADR-007 §3 says only `mismatch` blocks and `unverified` does
-    not; the check now runs **before** filing and a mismatch
-    returns early with `SaveReport { identity_ok: Some(false),
-    identity_mismatch_reason: Some(_), .. }` while `unverified`
-    reports `identity_ok: None` and proceeds. The real-Chrome
-    acceptance test (`SCITADEL_TEST_CHROME=<chromium> cargo test -p
-    scitadel-adapters --features browser-session --test
-    browser_session`) now passes, and asserts the four escape
-    shapes (popup, `target=_blank`, worker, redirect) were each
-    observed in the browser and blocked by the allowlist — not
-    merely absent from the "evil" server's log.
+- **Tier-4 browser-session route — pre-release correctness pass**
+  ([#256](https://github.com/vig-os/scitadel/issues/256)). Changes to
+  the Added entry above that keep its claims true on the way to merge,
+  folded into one accurate note for #256:
+  - **Pacer wiring.** `build_tier4_pacer` applied the tier-4
+    `BucketPolicy` (30 s min interval + 50 cap) to every allowlisted
+    host, including `doi.org`. The DOI Handle lookup is a `PaceTier::
+    Meta` call on the `doi.org` bucket; a 30 s cursor on that bucket
+    turns the second Handle call in a single save into a
+    `WaitTooLong` on a 10 s ceiling, so `resolve_doi_target_host`
+    swallowed the error and `--url`/Handle refused silently. The
+    pacer now applies the tier-4 override **only to publisher
+    buckets** (the allowlist's publisher-adjacent hosts), and every
+    known metadata/API bucket in `BucketPolicyTable` keeps its own
+    fast policy. `pacer_does_not_apply_tier4_to_doi_org_meta_lookups`
+    and `session_total_cap_is_counted_only_against_session_grants`
+    pin the invariant.
+  - **`--url` / Handle check fails closed.** `resolve_doi_handle_
+    urls` returns `Err` when the Handle API answered with no `URL`
+    entries at all (the DOI did not resolve to a publisher URL) or
+    could not be reached; `verify_url_matches_doi_bucket_with` now
+    refuses the no-target case instead of returning `Ok(())`. The
+    DOI is resolved **once** per work at the CLI (for the `--url`
+    bucket comparison) and the result rides into `save_opened`
+    through `OpenedWork.pre_resolved_handle_urls` so the second
+    Handle call never happens.
+    `verify_url_matches_doi_bucket_refuses_when_no_target_resolved`
+    pins the fail-closed arm.
+  - **Test-only switches are feature-gated.** The three
+    `BrowserSessionConfig.test_only_*` fields and the
+    `last_denied_urls` / `last_chrome_pid` / `set_handle_api_base_
+    for_tests` accessors are now behind the
+    `browser-session-test-hooks` cargo feature, which is NOT a
+    dependency of `browser-session` and is never enabled by the CLI
+    crate. A production `scitadel acquire-browser` binary has the
+    fields non-existent at the type level, not merely unreachable
+    at runtime. `Cdp::launch` is also now `pub(crate)` so the raw
+    transport can only be opened through `save_opened`'s validated
+    launch path. `last_denied_urls()` redacts to origin+path (no
+    query strings) in the same accessor call.
 - **The `patentsview` source works again**
   ([#268](https://github.com/vig-os/scitadel/issues/268)). USPTO paused
   its PatentSearch API on 2026-03-20 and `search.patentsview.org` no

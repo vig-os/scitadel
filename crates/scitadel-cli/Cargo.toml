@@ -21,6 +21,17 @@ path = "src/main.rs"
 # rather than a runtime toggle. Off by default.
 browser-session = ["scitadel-adapters/browser-session"]
 
+# Round-5 blocker 5: test-only hooks that would subvert S4's safety if
+# reachable from a production binary (override the Handle API endpoint,
+# disable the allowlist wall, force an error after launch). Deliberately
+# NOT a dependency of `browser-session` — a `cargo build --features
+# browser-session` of a release binary leaves the fields non-existent. A
+# `compile_fail` doc-test in the adapters crate pins this.
+browser-session-test-hooks = [
+    "browser-session",
+    "scitadel-adapters/browser-session-test-hooks",
+]
+
 [dependencies]
 scitadel-core = { path = "../scitadel-core", version = "0.8.0" } # x-release-please-version
 scitadel-db = { path = "../scitadel-db", version = "0.8.0" } # x-release-please-version

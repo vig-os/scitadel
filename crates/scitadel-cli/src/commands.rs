@@ -3370,14 +3370,26 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
     let http = PacedClient::new_default(generic_pacer.clone(), policy)
         .context("build PacedClient for DOI resolution")?;
 
-    // ADR §5: resolve the DOI via the Handle API and compare the
-    // resolved target's bucket (via the shared BucketPolicyTable) with
-    // the URL's bucket. A mismatch is refused — the human typed a URL
-    // for a different publisher than the paper's DOI points at.
+    // ADR §5: resolve the DOI ONCE via the Handle API, then:
+    //  - compare the resolved target's bucket with the URL's bucket
+    //    (refuse cross-publisher — the human typed a URL for a
+    //    different publisher than the paper's DOI points at);
+    //  - pass the resolved target list through `OpenedWork` so
+    //    `save_opened` reuses it instead of hitting the Handle API
+    //    a second time.
     //
     // The Handle resolution is a Meta-tier call (does not count against
-    // the tier-4 budget — see `session_total_cap_is_counted_only_against_session_grants`).
-    let resolved_target_host = resolve_doi_target_host(&http, doi_ref).await?;
+    // the tier-4 budget — see
+    // `session_total_cap_is_counted_only_against_session_grants` in
+    // the pacer tests).
+    let handle_targets =
+        scitadel_adapters::browser_session::resolve_doi_handle_urls(&http, doi_ref)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let resolved_target_host = handle_targets
+        .first()
+        .and_then(|t| url::Url::parse(t).ok())
+        .and_then(|u| u.host_str().map(str::to_string));
     verify_url_matches_doi_bucket(&http, doi_ref, url, resolved_target_host.as_deref())?;
 
     let work = OpenedWork {
@@ -3388,6 +3400,7 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
         expected_year,
         publisher,
         article_url: url.to_string(),
+        pre_resolved_handle_urls: handle_targets,
     };
 
     // Human-wait factory: each call returns a fresh stdin-line future so
@@ -3575,6 +3588,10 @@ fn load_browser_session_config_at(
             idp_hosts.push(d.to_string());
         }
     }
+    // Note: the `browser-session-test-hooks` feature is deliberately NOT
+    // enabled by the CLI crate, so a production binary doesn't even have
+    // the `test_only_*` fields on `BrowserSessionConfig` — there is no
+    // config.toml key that could reach them. (Round-5 blocker 5.)
     Ok(BrowserSessionConfig {
         chrome_path,
         profile_dir,
@@ -3582,10 +3599,11 @@ fn load_browser_session_config_at(
         idp_hosts,
         extra_args,
         host_map: Vec::new(),
-        // Never populated from the human-edited config: the field exists
-        // for the acceptance test only. See the field's doc comment.
+        #[cfg(feature = "browser-session-test-hooks")]
         test_only_insecure_origins: Vec::new(),
+        #[cfg(feature = "browser-session-test-hooks")]
         test_only_disable_protections: false,
+        #[cfg(feature = "browser-session-test-hooks")]
         test_only_force_error_after_launch: false,
     })
 }
@@ -3619,11 +3637,16 @@ fn verify_url_matches_doi_bucket_with(
     let parsed =
         url::Url::parse(url).map_err(|e| anyhow::anyhow!("--url `{url}` is not a URL: {e}"))?;
     let url_bucket = policy.bucket_for(&parsed);
+    // Fail-closed: no resolved target means the Handle API gave us
+    // nothing to compare against. `resolve_doi_handle_urls` now refuses
+    // that case before the call reaches here, but this arm is kept so
+    // the bucket check cannot be silently skipped. (Round-5 blocker 2.)
     let Some(target_host) = resolved_target_host else {
-        // Unknown DOI target: we can't cross-check here, but the
-        // per-request allowlist in `save_opened` still refuses anything
-        // outside the configured allow_hosts.
-        return Ok(());
+        anyhow::bail!(
+            "refusing: the paper's DOI did not resolve to any URL target. \
+             Either correct the paper's DOI or queue it through a route that \
+             does not depend on the Handle API."
+        );
     };
     // Build a synthetic URL for the target host so we can pass it through
     // the same `bucket_for` and compare bucket-to-bucket.
@@ -3642,105 +3665,85 @@ fn verify_url_matches_doi_bucket_with(
     );
 }
 
-/// Resolve a DOI through the Handle API (`https://doi.org/api/handles/<doi>`)
-/// to the host of the first `URL` value. `None` if the DOI doesn't resolve
-/// or the API returns no URL target.
-///
-/// A Meta-tier call — counted against doi.org's own bucket, NOT the
-/// tier-4 Session cap (see pacer test
-/// `session_total_cap_is_counted_only_against_session_grants`).
-#[cfg(feature = "browser-session")]
-async fn resolve_doi_target_host(
-    http: &scitadel_http::PacedClient,
-    doi: &str,
-) -> Result<Option<String>> {
-    use scitadel_core::ports::PaceTier;
-    let encoded: String = doi
-        .chars()
-        .flat_map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '~' | '/' | ':') {
-                vec![c]
-            } else {
-                let mut buf = [0u8; 4];
-                let bytes = c.encode_utf8(&mut buf).as_bytes().to_vec();
-                bytes
-                    .into_iter()
-                    .flat_map(|b| format!("%{b:02X}").chars().collect::<Vec<_>>())
-                    .collect()
-            }
-        })
-        .collect();
-    let url = format!("https://doi.org/api/handles/{encoded}");
-    let parsed = url::Url::parse(&url).map_err(|e| anyhow::anyhow!("doi handle URL: {e}"))?;
-    let response = match http
-        .get(
-            parsed,
-            PaceTier::Meta,
-            scitadel_http::SafeHeaders::default(),
-        )
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
-    };
-    let bytes = response.bytes().await.unwrap_or_default();
-    let v: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => return Ok(None),
-    };
-    let values = v.get("values").and_then(|x| x.as_array());
-    let Some(values) = values else {
-        return Ok(None);
-    };
-    for entry in values {
-        if entry.get("type").and_then(|t| t.as_str()) != Some("URL") {
-            continue;
-        }
-        if let Some(target) = entry.pointer("/data/value").and_then(|t| t.as_str())
-            && let Ok(target_url) = url::Url::parse(target)
-            && let Some(host) = target_url.host_str()
-        {
-            return Ok(Some(host.to_string()));
-        }
-    }
-    Ok(None)
-}
-
 /// Build the SQLite pacer used for a `scitadel acquire-browser` run.
 ///
 /// Factored out of `acquire_browser` so the unit test
 /// `pacer_is_wired_with_tier4_limits` can exercise the exact ≥30 s min
 /// interval and ≤50/≤150 caps the ADR names.
+///
+/// **What this pacer governs.** ADR-007 §4 names tier-4 numbers for one
+/// kind of grant only: a `PaceTier::Session` *Work* permit on a
+/// publisher bucket. The pacer's policy lookup is keyed by bucket, not
+/// by (tier, cost), so this function distinguishes publisher buckets
+/// from Meta buckets (doi.org Handle API, `api.crossref.org`, etc.) by
+/// *name*: a bucket that resolves to a known metadata/API name keeps
+/// its own [`BucketPolicyTable`] policy (fast, documented by the
+/// platform), and only the publisher buckets get the tier-4 override
+/// (30 s min interval + per-publisher cap).
+///
+/// The alternative — putting every allow_host under tier-4 — turns the
+/// first Handle API call into a 30 s wait that trips `WaitTooLong` for
+/// the Session-Work permit that follows on the same bucket. That was
+/// round-5 blocker 1.
 #[cfg(feature = "browser-session")]
 fn build_tier4_pacer(
     db: &Database,
     allow_hosts: &[&str],
 ) -> std::sync::Arc<scitadel_db::sqlite::SqlitePacer> {
     use scitadel_core::ports::{BucketPolicy, Cost, PaceTier};
-    use scitadel_db::sqlite::SqlitePacer;
+    use scitadel_db::sqlite::{PolicyLookup, SqlitePacer};
     use scitadel_http::BucketPolicyTable;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
     const TIER4_MIN_INTERVAL_MS: i64 = 30_000;
     const TIER4_PUBLISHER_CAP: i64 = 50;
     const TIER4_TOTAL_CAP: i64 = 150;
-    let policy = BucketPolicyTable::new();
-    let per_publisher = BucketPolicy::new(
+    // Buckets in BucketPolicyTable that are NOT publisher platforms:
+    // DOI/metadata/API/OA hosts the Handle resolution and the ladder
+    // depend on. They must keep their own policy even when they show up
+    // on the browser allowlist — a 30 s interval on `doi.org` would
+    // starve the DOI resolution critical path.
+    const NON_PUBLISHER_BUCKETS: &[&str] = &[
+        "doi.org",
+        "crossref",
+        "datacite",
+        "openalex",
+        "unpaywall",
+        "europepmc",
+        "pmc_oa",
+        "arxiv",
+        "biorxiv",
+    ];
+    let non_publisher: HashSet<&str> = NON_PUBLISHER_BUCKETS.iter().copied().collect();
+    let per_publisher_tier4 = BucketPolicy::new(
         TIER4_MIN_INTERVAL_MS,
         TIER4_PUBLISHER_CAP,
         TIER4_PUBLISHER_CAP,
     );
-    let mut lookup_map = HashMap::new();
+    let table = BucketPolicyTable::new();
+    let mut tier4_overrides: HashMap<scitadel_core::ports::Bucket, BucketPolicy> = HashMap::new();
     for host in allow_hosts {
         if let Ok(u) = url::Url::parse(&format!("https://{host}/")) {
-            let route = policy.resolve(&u);
-            lookup_map.insert(route.bucket, per_publisher);
+            let route = table.resolve(&u);
+            if !non_publisher.contains(route.bucket.as_str()) {
+                tier4_overrides.insert(route.bucket, per_publisher_tier4);
+            }
         }
     }
+    let overrides = Arc::new(tier4_overrides);
+    let table = Arc::new(table);
+    let policies: PolicyLookup = Arc::new({
+        let overrides = Arc::clone(&overrides);
+        let table = Arc::clone(&table);
+        move |bucket: &scitadel_core::ports::Bucket| {
+            overrides
+                .get(bucket)
+                .copied()
+                .unwrap_or_else(|| table.policy_for(bucket))
+        }
+    });
     let total_caps = HashMap::from([((PaceTier::Session, Cost::Work), TIER4_TOTAL_CAP)]);
-    std::sync::Arc::new(
-        SqlitePacer::with_policies(db.clone(), lookup_map, scitadel_http::UNKNOWN_HOST_POLICY)
-            .with_total_cap_map(total_caps),
-    )
+    Arc::new(SqlitePacer::new(db.clone(), policies).with_total_cap_map(total_caps))
 }
 
 #[cfg(all(test, feature = "browser-session"))]
@@ -3775,6 +3778,27 @@ mod browser_session_cli_tests {
             Some("www.sciencedirect.com"),
         )
         .expect("same-bucket URLs must pass");
+    }
+
+    #[test]
+    fn verify_url_matches_doi_bucket_refuses_when_no_target_resolved() {
+        // Round-5 blocker 2: a Handle API that returned no URL entries
+        // must NOT silently skip the bucket check. The CLI's
+        // `resolve_doi_handle_urls` now refuses that case upstream, but
+        // this arm keeps the `verify_url_matches_doi_bucket_with` layer
+        // honest too: no target => refuse.
+        let policy = BucketPolicyTable::new();
+        let err = verify_url_matches_doi_bucket_with(
+            &policy,
+            "https://www.nature.com/articles/123",
+            None,
+        )
+        .expect_err("no resolved target must refuse the save");
+        let s = err.to_string();
+        assert!(
+            s.contains("did not resolve") || s.contains("refusing"),
+            "error must name the no-target refusal: {s}"
+        );
     }
 
     #[test]
@@ -3914,6 +3938,68 @@ mod browser_session_cli_tests {
         assert!(
             first.not_before <= std::time::Instant::now() + std::time::Duration::from_secs(60),
             "permit should be near-now (jittered up to 15s)"
+        );
+    }
+
+    #[tokio::test]
+    async fn pacer_does_not_apply_tier4_to_doi_org_meta_lookups() {
+        // Round-5 blocker 1 regression: the pre-fix pacer applied the
+        // tier-4 30s min-interval to doi.org, which turns the second
+        // Handle API call in the save flow into a WaitTooLong. doi.org
+        // (and every known metadata/API bucket in BucketPolicyTable)
+        // must keep its own fast policy even when the allow_hosts list
+        // includes it.
+        use scitadel_core::ports::Bucket;
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        db.migrate().unwrap();
+        let pacer = build_tier4_pacer(&db, &["doi.org", "publisher.example"]);
+        // Two consecutive Meta-tier Request permits on doi.org must
+        // both succeed (fast metadata policy, 500ms interval, not 30s).
+        let p1 = pacer
+            .acquire(&Bucket("doi.org".into()), PaceTier::Meta, Cost::Request)
+            .await
+            .expect("first doi.org request must be allowed");
+        // wait for the 500ms min_interval then try the second.
+        tokio::time::sleep_until(p1.not_before.into()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        pacer
+            .acquire(&Bucket("doi.org".into()), PaceTier::Meta, Cost::Request)
+            .await
+            .expect(
+                "second doi.org request inside 10s must NOT trip tier-4 \
+                 min_interval — Meta-tier bucket keeps its own policy",
+            );
+    }
+
+    #[tokio::test]
+    async fn session_total_cap_is_counted_only_against_session_grants() {
+        // Round-5 blocker 1: the 150-total cap is scoped to
+        // `(PaceTier::Session, Cost::Work)`. Meta-tier doi.org calls do
+        // NOT count against it, so a long DOI-resolution campaign cannot
+        // exhaust the tier-4 budget.
+        use scitadel_core::ports::Bucket;
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        db.migrate().unwrap();
+        let pacer = build_tier4_pacer(&db, &["doi.org"]);
+        // Use up a few doi.org Meta Request grants (well under its own cap).
+        for _ in 0..3 {
+            let p = pacer
+                .acquire(&Bucket("doi.org".into()), PaceTier::Meta, Cost::Request)
+                .await
+                .expect("doi.org Meta must be allowed");
+            tokio::time::sleep_until(p.not_before.into()).await;
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        }
+        // Count against the Session/Work total cap (150): still 0.
+        assert_eq!(
+            pacer
+                .spent(&Bucket("doi.org".into()), PaceTier::Session, Cost::Work,)
+                .await
+                .unwrap(),
+            0,
+            "doi.org Meta lookups must not land in the Session/Work ledger"
         );
     }
 }
