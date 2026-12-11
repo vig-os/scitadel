@@ -2,7 +2,7 @@
 type: issue
 state: open
 created: 2026-09-29T12:26:32Z
-updated: 2026-12-05T07:50:48Z
+updated: 2026-12-11T13:24:56Z
 author: renovate[bot]
 author_url: https://github.com/renovate[bot]
 url: https://github.com/vig-os/scitadel/issues/244
@@ -13,7 +13,7 @@ milestone: none
 projects: none
 parent: none
 children: none
-synced: 2026-12-05T09:57:23.710Z
+synced: 2026-12-11T17:20:00.245Z
 ---
 
 # [Issue 244]: [Dependency Dashboard](https://github.com/vig-os/scitadel/issues/244)
@@ -25,7 +25,7 @@ This issue lists Renovate updates and detected dependencies. Read the [Dependenc
 The following updates are awaiting their schedule. To get an update now, click on a checkbox below.
 
  - [ ] <!-- unschedule-branch=renovate/rpassword-7.x-lockfile -->chore(deps): update rust crate rpassword to v7.5.5
- - [ ] <!-- unschedule-branch=renovate/serde_json-1.x-lockfile -->chore(deps): update rust crate serde_json to v1.0.154
+ - [ ] <!-- unschedule-branch=renovate/serde_json-1.x-lockfile -->chore(deps): update rust crate serde_json to v1.0.157
  - [ ] <!-- unschedule-branch=renovate/thiserror-2.x-lockfile -->chore(deps): update rust crate thiserror to v2.0.21
  - [ ] <!-- unschedule-branch=renovate/tokio-tracing-monorepo -->chore(deps): update rust crate tracing-subscriber to v0.3.23
  - [ ] <!-- unschedule-branch=renovate/unicode-normalization-0.x-lockfile -->chore(deps): update rust crate unicode-normalization to v0.1.26
@@ -35,7 +35,7 @@ The following updates are awaiting their schedule. To get an update now, click o
  - [ ] <!-- unschedule-branch=renovate/clap-4.x-lockfile -->chore(deps): update rust crate clap to v4.6.10
  - [ ] <!-- unschedule-branch=renovate/insta-1.x-lockfile -->chore(deps): update rust crate insta to v1.49.0
  - [ ] <!-- unschedule-branch=renovate/proptest-1.x-lockfile -->chore(deps): update rust crate proptest to v1.12.0
- - [ ] <!-- unschedule-branch=renovate/rmcp-3.x-lockfile -->chore(deps): update rust crate rmcp to v3.12.1
+ - [ ] <!-- unschedule-branch=renovate/rmcp-3.x-lockfile -->chore(deps): update rust crate rmcp to v3.13.0
  - [ ] <!-- unschedule-branch=renovate/tempfile-3.x-lockfile -->chore(deps): update rust crate tempfile to v3.27.0
  - [ ] <!-- unschedule-branch=renovate/tokio-1.x-lockfile -->chore(deps): update rust crate tokio to v1.54.1
  - [ ] <!-- unschedule-branch=renovate/uuid-1.x-lockfile -->chore(deps): update rust crate uuid to v1.29.3
@@ -45,7 +45,7 @@ The following updates are awaiting their schedule. To get an update now, click o
  - [ ] <!-- unschedule-branch=renovate/quick-xml-0.x -->fix(deps): update rust crate quick-xml to 0.42
  - [ ] <!-- unschedule-branch=renovate/r2d2_sqlite-0.x -->fix(deps): update rust crate r2d2_sqlite to 0.38
  - [ ] <!-- unschedule-branch=renovate/reqwest-0.x -->fix(deps): update rust crate reqwest to 0.13
- - [ ] <!-- unschedule-branch=renovate/rusqlite-0.x -->fix(deps): update rust crate rusqlite to 0.43
+ - [ ] <!-- unschedule-branch=renovate/rusqlite-0.x -->fix(deps): update rust crate rusqlite to 0.44
  - [ ] <!-- unschedule-branch=renovate/scraper-0.x -->fix(deps): update rust crate scraper to 0.29
  - [ ] <!-- unschedule-branch=renovate/sha1-0.x -->fix(deps): update rust crate sha1 to 0.11
  - [ ] <!-- unschedule-branch=renovate/sha2-0.x -->fix(deps): update rust crate sha2 to 0.11
@@ -64,11 +64,11 @@ The following updates have all been created. To force a retry/rebase of any, cli
  - [ ] <!-- rebase-branch=renovate/actions-create-github-app-token-digest -->[chore(deps): update actions/create-github-app-token digest to f418cff](../pull/309)
  - [ ] <!-- rebase-branch=renovate/anyhow-1.x-lockfile -->[chore(deps): update rust crate anyhow to v1.0.105](../pull/310)
  - [ ] <!-- rebase-branch=renovate/async-trait-0.x-lockfile -->[chore(deps): update rust crate async-trait to v0.1.92](../pull/342)
- - [ ] <!-- rebase-branch=renovate/chrono-0.x-lockfile -->[chore(deps): update rust crate chrono to v0.4.45](../pull/343)
+ - [ ] <!-- rebase-branch=renovate/chrono-0.x-lockfile -->[chore(deps): update rust crate chrono to v0.4.46](../pull/343)
  - [ ] <!-- rebase-branch=renovate/rust-futures-monorepo -->[chore(deps): update rust crate futures to v0.3.34](../pull/347)
  - [ ] <!-- rebase-branch=renovate/libc-0.x-lockfile -->[chore(deps): update rust crate libc to v0.2.191](../pull/348)
  - [ ] <!-- rebase-branch=renovate/schemars-1.x-lockfile -->[chore(deps): update rust crate schemars to v1.2.3](../pull/349)
- - [ ] <!-- rebase-branch=renovate/serde-monorepo -->[chore(deps): update rust crate serde to v1.0.229](../pull/350)
+ - [ ] <!-- rebase-branch=renovate/serde-monorepo -->[chore(deps): update rust crate serde to v1.0.230](../pull/350)
  - [ ] <!-- rebase-all-open-prs -->**Click on this checkbox to rebase all open PRs at once**
 
 ## Detected Dependencies
@@ -79,9 +79,9 @@ The following updates have all been created. To force a retry/rebase of any, cli
 <details><summary>Cargo.toml (38)</summary>
 
  - `uuid 1` → [Updates: `lock file @ 1.29.3`]
- - `chrono 0.4` → [Updates: `lock file @ 0.4.45`]
- - `serde 1` → [Updates: `lock file @ 1.0.229`]
- - `serde_json 1` → [Updates: `lock file @ 1.0.154`]
+ - `chrono 0.4` → [Updates: `lock file @ 0.4.46`]
+ - `serde 1` → [Updates: `lock file @ 1.0.230`]
+ - `serde_json 1` → [Updates: `lock file @ 1.0.157`]
  - `thiserror 2` → [Updates: `lock file @ 2.0.21`]
  - `anyhow 1` → [Updates: `lock file @ 1.0.105`]
  - `sha2 0.10` → [Updates: `0.11`]
@@ -91,7 +91,7 @@ The following updates have all been created. To force a retry/rebase of any, cli
  - `reqwest 0.12` → [Updates: `0.13`]
  - `url 2` → [Updates: `lock file @ 2.5.9`]
  - `quick-xml 0.37` → [Updates: `0.42`]
- - `rusqlite 0.32` → [Updates: `0.43`]
+ - `rusqlite 0.32` → [Updates: `0.44`]
  - `r2d2 0.8`
  - `r2d2_sqlite 0.25` → [Updates: `0.38`]
  - `tracing 0.1`
@@ -103,7 +103,7 @@ The following updates have all been created. To force a retry/rebase of any, cli
  - `clap 4` → [Updates: `lock file @ 4.6.10`]
  - `ratatui 0.30`
  - `crossterm 0.29`
- - `rmcp 3.4` → [Updates: `lock file @ 3.12.1`]
+ - `rmcp 3.4` → [Updates: `lock file @ 3.13.0`]
  - `schemars 1` → [Updates: `lock file @ 1.2.3`]
  - `pdf-extract 0.7` → [Updates: `0.12`]
  - `scraper 0.20` → [Updates: `0.29`]
