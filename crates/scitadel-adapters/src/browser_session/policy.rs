@@ -163,7 +163,13 @@ impl Allowlist {
 /// hosts.
 ///
 /// Shape, as the 2026-12-11 ADR amendment specifies:
-/// `"MAP * ~NOTFOUND, EXCLUDE <host>, EXCLUDE <host>, …"`.
+/// `"MAP * ~NOTFOUND, EXCLUDE <host>, EXCLUDE *.<host>, …"`.
+///
+/// Chrome's `EXCLUDE <host>` matches the exact host only — it does **not**
+/// cover subdomains. The spike verified that `EXCLUDE *.localtest.me`
+/// extends the exclusion to every subdomain; both a bare `EXCLUDE host` and
+/// a wildcard `EXCLUDE *.host` are emitted here so `publisher.example` and
+/// `www.publisher.example` both reach normal DNS.
 ///
 /// Returns `None` when the allowlist is empty — the caller refuses to launch
 /// in that case rather than open a browser with an unenforceable wall.
@@ -172,10 +178,11 @@ pub fn host_resolver_rules(allow: &Allowlist) -> Option<String> {
     if allow.is_empty() {
         return None;
     }
-    let mut parts: Vec<String> = Vec::with_capacity(allow.hosts.len() + 1);
+    let mut parts: Vec<String> = Vec::with_capacity(allow.hosts.len() * 2 + 1);
     parts.push("MAP * ~NOTFOUND".to_string());
     for host in allow.hosts() {
         parts.push(format!("EXCLUDE {host}"));
+        parts.push(format!("EXCLUDE *.{host}"));
     }
     Some(parts.join(", "))
 }
@@ -421,9 +428,17 @@ mod tests {
         let got = host_resolver_rules(&allow).expect("non-empty allowlist");
         assert!(got.starts_with("MAP * ~NOTFOUND"));
         for host in allow.hosts() {
+            // Both the bare host and the subdomain wildcard: Chrome's
+            // EXCLUDE matches exact host only, so `www.<host>` needs its
+            // own wildcard entry (the spike verified `EXCLUDE *.localtest.me`
+            // works).
             assert!(
                 got.contains(&format!("EXCLUDE {host}")),
                 "{host} missing from resolver rules"
+            );
+            assert!(
+                got.contains(&format!("EXCLUDE *.{host}")),
+                "*.{host} missing from resolver rules"
             );
         }
         // Strict shape: the first segment is MAP, every other is EXCLUDE.
@@ -432,6 +447,27 @@ mod tests {
         for seg in &segments[1..] {
             assert!(seg.starts_with("EXCLUDE "), "unexpected segment: {seg}");
         }
+    }
+
+    #[test]
+    fn host_resolver_rules_covers_www_subdomain_of_an_allowlisted_host() {
+        // Verifies the fix for blocker #3: a bare `EXCLUDE <host>` is NOT
+        // enough — Chrome's resolver-rules EXCLUDE matches exact hosts only.
+        // Without `EXCLUDE *.host`, `www.publisher.example` falls through to
+        // `MAP * ~NOTFOUND` and the launch-time wall swallows the URL.
+        let allow = Allowlist::new(["publisher.example"]);
+        let got = host_resolver_rules(&allow).expect("non-empty allowlist");
+        assert!(
+            got.contains("EXCLUDE *.publisher.example"),
+            "wildcard subdomain exclusion missing: {got}"
+        );
+        // And per-request matching (used by the Fetch handler) must agree.
+        assert_eq!(
+            allow.check("https://www.publisher.example/paper.pdf"),
+            Verdict::Allow,
+            "the per-request check must accept www.<host> whenever the \
+             resolver rules do"
+        );
     }
 
     #[test]

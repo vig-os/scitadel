@@ -21,50 +21,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     from a build compiled with `--features browser-session`. There is
     no MCP verb; agents cannot trigger browser fetching, choose the
     URL, pick the browser, or change pacing.
+  - **One-click = one human action.** scitadel opens the queued
+    work's URL and waits on a `HumanSignal` (CLI: stdin "press
+    Enter"; test: a programmatic signal) before it saves. A
+    bot-challenge detector (Cloudflare "Just a moment…", 403 HTML
+    where a PDF was expected, `challenges.cloudflare.com` frames)
+    reports `needs_browser_challenge` and files nothing — never an
+    identity verdict computed from a login/challenge page.
   - **Transport** (R1 ruling on the browser spike amendment). We
     drive Chrome over `--remote-debugging-pipe` using scitadel's own
     CDP transport typed with `chromiumoxide_cdp` /
     `chromiumoxide_types` — not the `chromiumoxide` crate's
     `Browser`/`Handler`, not a fork. fd 3/4 are set up with `pipe` +
     `fcntl(FD_CLOEXEC)` + `pre_exec` `dup2` so the same code works
-    on Linux and macOS. No CDP port is ever opened.
+    on Linux and macOS. No CDP port is ever opened. The transport
+    `send` is module-private: every call goes through a typed wrapper
+    (`fetch_enable`, `page_navigate`, `target_create_target`, …), and
+    a runtime method-name allowlist refuses anything outside the nine
+    commands S4 uses.
   - **Allowlist, two layers** (R2 (c) ruling). Chrome starts with
-    `--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE <host>, ..."`
-    (layer 1: nothing off-platform even resolves) and every attached
+    `--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE <host>, EXCLUDE
+    *.<host>, ..."` (layer 1: nothing off-platform even resolves, and
+    the wildcard form covers every subdomain — Chrome's bare
+    `EXCLUDE host` matches the exact host only) and every attached
     target gets `Fetch.enable` at the Request stage via
     `Target.setAutoAttach { autoAttach, waitForDebuggerOnStart,
     flatten }` plus a nested `setAutoAttach` recursion for popups,
     iframes, workers and service workers (layer 2: per-request
-    origin check). Loopback, RFC 1918, link-local and `.local`
-    hosts deny unconditionally in the per-request check.
+    origin check). Fail-closed: a Fetch.enable that fails for a
+    target closes that target instead of releasing it. Loopback,
+    RFC 1918, link-local and `.local` hosts deny unconditionally.
+    `extra_args` refuses `--proxy-*`, `--host-resolver-rules`,
+    `--remote-debugging-*`, `--user-data-dir`, `--enable-automation`,
+    and every `--unsafely-*`.
   - **Cookies, headers, raw frames** (ADR-007 §6 cookie-header
     safety). The typed `Fetch.requestPaused` event struct has no
     `headers` field, and the transport scrubs incoming frames of any
     `Cookie` header before the event enters the dispatch channel. A
-    workspace `clippy.toml` with `disallowed-types` and
-    `disallowed-methods` entries refuses every CDP cookie command
-    (`Network.getCookies`, `Network.getAllCookies`, `Storage.getCookies`)
-    at compile time.
-  - **Save the artefacts.** Full text, SI (fetched with in-page
-    `fetch({credentials:'include'})` so the session cookie goes with
-    it), tables (extracted as JSON via a new
-    `scitadel_adapters::html_tables::extract_tables` with rowspan /
-    colspan handling, captions and locator derivation, reusable by
-    S5) and figure references. Every captured body gets a magic-byte
-    check; HTML served in place of the expected PDF reports
-    `needs_browser_challenge` so the CLI tells the human "finish the
-    check in the browser window and re-run".
-  - **Identity.** A post-fetch identity check runs against the
-    paper's title / first-author / year and files an `action_list`
-    item on mismatch. Pacer: `PaceTier::Session` at ≥30s + jitter per
-    work.
+    workspace `clippy.toml` with `disallowed-types` entries refuses
+    the two cookie-read param types `chromiumoxide_cdp` 0.9.1 exposes
+    (`Network.getCookies`, `Storage.getCookies`); the transport's
+    runtime method-name allowlist refuses all three commands
+    (`Network.getCookies`, `Network.getAllCookies`,
+    `Storage.getCookies`) with a unit test.
+  - **Save the artefacts.** Full text — in-page
+    `fetch({credentials:'include'})` for same-origin PDFs; a
+    navigate-and-then-fetch for cross-origin PDFs (the ScienceDirect
+    shape, where the PDF is on a different host with no CORS) — and
+    an HTML-fulltext fallback (`kind = fulltext_html`) when there is
+    no PDF. SI, tables (extracted as JSON via a new
+    `scitadel_adapters::html_tables::extract_tables` with a proper
+    occupancy grid for `rowspan`/`colspan`, implicit-close `<td>`
+    handling, nested-table isolation, ragged rows, captions and
+    locator derivation, reusable by S5) and figure references
+    (`src` checked against the allowlist). Every captured body gets
+    a magic-byte check.
+  - **Pacer.** `PaceTier::Session` at ≥30 s + jitter per work,
+    with per-publisher cap ≤50 works / rolling 24 h and total cap
+    ≤150 works across every publisher, wired from the CLI through
+    the shared SQLite ledger (one ledger process-wide, ADR-007 §4).
   - Acceptance tests at
     `crates/scitadel-adapters/tests/browser_session.rs` (gated on
-    `SCITADEL_TEST_CHROME`) cover the redirect-to-non-publisher
-    block (`window.open`, `target=_blank`, service worker's own
-    fetch) with two fixture servers on distinct loopback hosts and
-    assert the saved `artefacts` row's `access_basis` and
-    `auth_context`.
+    `SCITADEL_TEST_CHROME`) serve a service worker from the fixture
+    publisher origin (rendered secure via a test-only
+    `--unsafely-treat-insecure-origin-as-secure` hook unreachable
+    from `extra_args`) and assert every escape route — HTTP 302
+    redirect, JS-driven nav, iframe, popup, `target=_blank`, fetch,
+    beacon, dedicated worker, service worker install-time fetch,
+    service worker top-level fetch — reached the browser and was
+    denied by the allowlist. A control request verifies the evil
+    fixture server IS reachable when unprotected, so silence never
+    reads as pass.
 
 - **OpenAlex title-aware search + DOI → metadata lookup**
   ([#210](https://github.com/vig-os/scitadel/issues/210)). Two additions

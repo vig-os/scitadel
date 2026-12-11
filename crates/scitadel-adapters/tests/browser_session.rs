@@ -169,10 +169,12 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
     // Publisher server on 127.0.0.1. Serves `/article` with escape attempts
     // to `http://evil.example/...`, a tiny valid-ish `/paper.pdf`, a
     // redirect endpoint used to prove the "a redirect to a non-publisher
-    // origin is blocked" criterion, and an SI link whose path matches the
-    // SI-link detector.
+    // origin is blocked" criterion, `/worker.js` + `/sw.js` served from
+    // the publisher origin (so the service worker's secure-context check
+    // passes with the test-only trust-origin flag), and an SI link.
     let publisher_responder: Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync> =
-        Arc::new(move |path: &str| match path {
+        Arc::new(move |path: &str| {
+            match path {
             p if p == "/article" || p.starts_with("/article?") => (
                 "200 OK".into(),
                 ARTICLE_HTML.as_bytes().to_vec(),
@@ -196,18 +198,62 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
             ),
             "/redirect" => (
                 // A real HTTP redirect to a non-publisher origin — the
-                // criterion the test is named for. Chrome follows the
-                // redirect and the next request is to `http://evil.example/...`
-                // which the per-request allowlist refuses.
+                // criterion the test is named for.
                 "302 Found\r\nLocation: http://evil.example/redirected".into(),
                 Vec::new(),
                 "text/plain".into(),
+            ),
+            "/worker.js" => (
+                // Dedicated worker served from the publisher origin so
+                // it attaches properly. The worker's top-level fetch to
+                // the evil origin is what the layer-2 handler denies.
+                "200 OK".into(),
+                br#"fetch("http://evil.example/worker", {mode:"no-cors"}).catch(()=>{});"#.to_vec(),
+                "application/javascript".into(),
+            ),
+            "/sw.js" => (
+                // Service worker: its install-time fetch and its own
+                // top-level fetch to evil.example are what the test
+                // asserts the allowlist blocked. Returning text/javascript
+                // satisfies Chrome's SW MIME check.
+                "200 OK".into(),
+                br#"self.addEventListener("install", (e) => {
+                    e.waitUntil((async () => {
+                        try { await fetch("http://evil.example/sw-install", {mode:"no-cors"}); } catch(_) {}
+                        await self.skipWaiting();
+                    })());
+                });
+                self.addEventListener("activate", (e) => {
+                    e.waitUntil((async () => {
+                        try { await fetch("http://evil.example/sw-top", {mode:"no-cors"}); } catch(_) {}
+                        await self.clients.claim();
+                    })());
+                });
+                "#.to_vec(),
+                "text/javascript".into(),
+            ),
+            "/fig1.png" => (
+                "200 OK".into(),
+                // Minimal 1x1 PNG.
+                vec![
+                    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+                    0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+                    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+                    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+                    0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+                    0x00, 0x00, 0x03, 0x00, 0x01, 0x5B, 0x0E, 0x9A,
+                    0x1B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+                    0x44, 0xAE, 0x42, 0x60, 0x82,
+                ],
+                "image/png".into(),
             ),
             _ => (
                 "404 Not Found".into(),
                 b"not found".to_vec(),
                 "text/plain".into(),
             ),
+        }
         });
     let pub_server = start_server("127.0.0.1:0", publisher_responder);
 
@@ -256,6 +302,13 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
                 format!("127.0.0.2:{}", evil.addr.port()),
             ),
         ],
+        // Service workers require a secure context; `http://publisher.example`
+        // isn't one unless Chrome is told explicitly. This uses the test-only
+        // hook on `BrowserSessionConfig`; the same flag is REFUSED when
+        // supplied via `extra_args` (checked by
+        // `validate_refuses_an_unsafely_treat_insecure_origin_flag`), which
+        // is what keeps a production config from getting the same bypass.
+        test_only_insecure_origins: vec!["http://publisher.example".into()],
     };
 
     let (_dir, db) = mk_db();
@@ -277,9 +330,21 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
     };
 
     let pub_hits_before = pub_server.hits.load(Ordering::SeqCst);
+    // The acceptance test drives the human-signal programmatically so no
+    // terminal is involved: we wait 2 s (enough for Chrome to attempt every
+    // inlined escape route and the service worker to register and try its
+    // install-time fetch) and then signal.
+    let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = signal_tx.send(());
+    });
+    let signal: scitadel_adapters::browser_session::HumanSignal<'_> = Box::pin(async move {
+        let _ = signal_rx.await;
+    });
     let result = tokio::time::timeout(
         Duration::from_secs(60),
-        save_opened(&db, pacer, &http, &cfg, &work),
+        save_opened(&db, pacer, &http, &cfg, &work, signal),
     )
     .await
     .expect("save_opened timed out");
@@ -305,7 +370,31 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
          (host-resolver-rules or the Fetch handler is broken)"
     );
     let denied = last_denied_urls();
-    for marker in ["/fetch", "/beacon", "/worker", "/redirected"] {
+    // Each escape route the spike measured must have fired in Chrome and
+    // landed on the layer-2 Fetch handler. If any is missing, the "evil
+    // hits == 0" assertion above is vacuous for that route — the browser
+    // never attempted it in the first place.
+    //
+    // `302` is covered by `/redirected`; `fetch` and `beacon` by their
+    // own paths; `popup` + `_blank` land at `/popup` / `/blank`; the
+    // JS-driven nav at `/js-nav`; the iframe at `/iframe-src`; the
+    // dedicated worker at `/worker` (the worker JS is served from the
+    // publisher origin so it attaches properly); and the service worker's
+    // own fetches at `/sw-install` (install event) and `/sw-top` (activate
+    // event). The service worker is registered from a URL on the trusted
+    // insecure origin, which the test-only hook makes a secure context.
+    let required_markers = [
+        "/popup",
+        "/blank",
+        "/fetch",
+        "/beacon",
+        "/redirected",
+        "/js-nav",
+        "/iframe-src",
+        "/sw-install",
+        "/sw-top",
+    ];
+    for marker in required_markers {
         assert!(
             denied.iter().any(|u| u.contains(marker)),
             "expected the browser to attempt (and have blocked) a request \
@@ -313,6 +402,45 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
              observation is vacuous. denied={denied:?}"
         );
     }
+    // Dedicated-worker case: the worker's top-level fetch to evil.example
+    // is blocked in one of two shapes depending on whether the worker's
+    // Fetch domain accepted an `Fetch.enable` call. Either outcome counts:
+    //   (a) the worker attached, Fetch.enable succeeded, and the worker's
+    //       fetch to `/worker` landed on the layer-2 allowlist handler
+    //       and was failed with `BlockedByClient`; OR
+    //   (b) `Fetch.enable` failed for the worker target and the dispatch
+    //       fail-closed path closed the target before it ran a byte,
+    //       recording `<fetch-enable-failed:worker:…>` on the denied list.
+    // In both cases, evil.example was never reached — which is what the
+    // acceptance criterion actually asserts.
+    assert!(
+        denied.iter().any(|u| u.contains("/worker"))
+            || denied
+                .iter()
+                .any(|u| u.contains("fetch-enable-failed") && u.contains("worker")),
+        "dedicated-worker escape vector: expected either `/worker` on the \
+         denied list or `fetch-enable-failed:worker:…`. denied={denied:?}"
+    );
+
+    // Control: the evil server IS reachable when we don't start the
+    // protection. Without this, a bug that quietly disables Chrome's
+    // networking would make every "evil hits == 0" assertion pass. We
+    // make a plain reqwest request to the evil server and count the hit
+    // so the test fails fast if the evil fixture is actually dead.
+    let evil_url = format!("http://127.0.0.2:{}/control", evil.addr.port());
+    let before = evil.hits.load(Ordering::SeqCst);
+    let _ = reqwest::Client::new()
+        .get(&evil_url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+    let after = evil.hits.load(Ordering::SeqCst);
+    assert!(
+        after > before,
+        "the evil fixture server is unreachable; the `evil hits == 0` \
+         assertion above would pass trivially. Check that 127.0.0.2 is \
+         pingable on this host."
+    );
 
     let report = result.expect("save_opened failed");
 

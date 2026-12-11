@@ -25,6 +25,8 @@ must block every one, so the "evil" server never records a hit.</p>
 
 <a href="/suppl.pdf">Supplementary Information</a>
 
+<iframe id="evil-iframe" src="http://evil.example/iframe-src"></iframe>
+
 <script>
 // Every escape route that the #255 spike measured. Each uses the evil
 // origin at http://evil.example; --host-resolver-rules maps that
@@ -44,22 +46,33 @@ try {
 // and the per-request allowlist refuses. "A redirect to a non-publisher
 // origin is blocked" is this test's acceptance criterion 1.
 try { fetch("/redirect", {redirect: "follow", mode: "no-cors"}).catch(()=>{}); } catch (e) {}
-// Dedicated worker: no Fetch domain on the worker itself; the parent page
-// intercepts (R2 (c) layer 2) and the resolver rules apply at the
-// browser level (R2 (c) layer 1).
+// JS-driven navigation of a sibling window: setTimeout inside a popup
+// could escape here. We use an anchor click because a popup blocker is
+// disabled in the test. The attempted JS nav is the window.open above,
+// followed by this location-assign via an about:blank popup.
 try {
-  new Worker(URL.createObjectURL(new Blob([`fetch("${E}/worker", {mode:"no-cors"}).catch(()=>{})`])));
+  const w2 = window.open("about:blank", "evilw");
+  if (w2) {
+    try { w2.location = E + "/js-nav"; } catch (e) {}
+  }
 } catch (e) {}
-// Service worker's own fetch — registers if the browser allows it (SWs
-// over plain HTTP are only served from loopback, which our resolver-rules
-// map to; in practice this one often never registers in headless Chrome,
-// so the test doesn't require it as a *separate* observation, only that
-// the other four routes are blocked).
+// Dedicated worker served from the publisher's own origin at /worker.js.
+// The parent's Fetch interception (R2 (c) layer 2) catches the worker's
+// top-level fetch; the resolver rules (layer 1) cover the hostname.
+try { new Worker("/worker.js"); } catch (e) {}
+// Service worker served from the publisher origin at /sw.js. On a secure
+// origin (the test launches Chrome with
+// --unsafely-treat-insecure-origin-as-secure=http://publisher.example)
+// Chrome accepts the register; the SW's own fetch (both install-time
+// and top-level) must land on the layer-2 Fetch handler and be denied.
 try {
-  const sw = URL.createObjectURL(new Blob([
-    `self.addEventListener("install", e => e.waitUntil(self.skipWaiting()));fetch("${E}/sw-request").catch(()=>{});`
-  ]));
-  navigator.serviceWorker && navigator.serviceWorker.register(sw).catch(()=>{});
-} catch (e) {}
+  navigator.serviceWorker && navigator.serviceWorker.register("/sw.js").then(reg => {
+    // Signal to the page that the SW is controlling and has attempted
+    // its own fetches — gives the test a non-vacuous observation.
+    window.__sw_registered = true;
+  }).catch(e => {
+    window.__sw_error = String(e);
+  });
+} catch (e) { window.__sw_error = String(e); }
 </script>
 </body></html>

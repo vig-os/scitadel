@@ -3305,10 +3305,12 @@ fn render_acquire(report: &scitadel_adapters::acquire::AcquireReport) -> String 
 #[cfg(feature = "browser-session")]
 #[allow(clippy::similar_names)] // `paper`, `pacer`, `papers` are all load-bearing nouns here.
 pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Result<()> {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
-    use scitadel_adapters::browser_session::{OpenedWork, save_opened};
+    use scitadel_adapters::browser_session::{HumanSignal, OpenedWork, save_opened};
     use scitadel_core::ports::PaperRepository as _;
+    use scitadel_core::ports::{Cost, PaceTier};
     use scitadel_db::sqlite::SqlitePacer;
     use scitadel_http::{BucketPolicyTable, PacedClient};
 
@@ -3342,28 +3344,72 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
     // The reference layout is `acquire.browser.{chrome_path, profile_dir,
     // allow_hosts}` — if any of those is missing we refuse with a message
     // that names the path, rather than reading a surprise default.
+    // SCITADEL_DB may redirect the db file (test / alternate library) but
+    // it must NOT influence the browser config — that comes only from
+    // `<config_dir>/config.toml`, which is the human-edited file next to
+    // the db (secondary review item: config_source_from_env).
     let browser_cfg = load_browser_session_config(&config)?;
 
-    // Share the ladder's pacer: one SQLite ledger for the whole process,
-    // as ADR-007 §4 requires.
+    // ADR §5: a work with no DOI / no handle URL is refused rather than
+    // silently relying on the human-entered URL being correct — the DOI is
+    // the identity anchor and without it the `--url` has to carry the
+    // publisher resolution single-handed, which this route explicitly
+    // isn't trusted to do (the ladder is).
+    let doi_ref = doi.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "paper {} has no DOI; the browser-session route resolves the \
+             DOI through the Handle API and refuses an unanchored URL. \
+             Either set the paper's DOI first, or queue it through the \
+             open-access ladder which does not require one.",
+            paper.id.as_str()
+        )
+    })?;
+
+    // Pacer with tier-4 limits — ADR-007 §4 session caps:
+    //   per publisher: ≤ 50 works / rolling 24 h,
+    //   total:         ≤ 150 works / rolling 24 h,
+    //   min interval:  ≥ 30 s/work (jitter is added by SqlitePacer).
+    #[allow(clippy::items_after_statements)]
+    const TIER4_MIN_INTERVAL_MS: i64 = 30_000;
+    #[allow(clippy::items_after_statements)]
+    const TIER4_PUBLISHER_CAP: i64 = 50;
+    #[allow(clippy::items_after_statements)]
+    const TIER4_TOTAL_CAP: i64 = 150;
     let policy = BucketPolicyTable::new();
-    let mut lookup_map: std::collections::HashMap<
-        scitadel_core::ports::Bucket,
-        scitadel_core::ports::BucketPolicy,
-    > = std::collections::HashMap::new();
+    let tier4_per_publisher_policy = scitadel_core::ports::BucketPolicy::new(
+        TIER4_MIN_INTERVAL_MS,
+        TIER4_PUBLISHER_CAP,
+        TIER4_PUBLISHER_CAP,
+    );
+    let mut lookup_map: HashMap<scitadel_core::ports::Bucket, scitadel_core::ports::BucketPolicy> =
+        HashMap::new();
     for host in browser_cfg.allowlist.hosts() {
         if let Ok(u) = url::Url::parse(&format!("https://{host}/")) {
             let route = policy.resolve(&u);
-            lookup_map.insert(route.bucket, route.policy);
+            // For Session-tier work, every publisher bucket shares the
+            // tier-4 defaults; the ladder's own TDM/Oa policy stays on
+            // its own tiers.
+            lookup_map.insert(route.bucket, tier4_per_publisher_policy);
         }
     }
-    let pacer: Arc<dyn scitadel_core::ports::Pacer> = Arc::new(SqlitePacer::with_policies(
-        db.clone(),
-        lookup_map,
-        scitadel_http::UNKNOWN_HOST_POLICY,
-    ));
+    // Total-cap map: ≤ 150 Session works / 24 h across every publisher.
+    let total_caps: HashMap<(PaceTier, Cost), i64> =
+        HashMap::from([((PaceTier::Session, Cost::Work), TIER4_TOTAL_CAP)]);
+    let pacer: Arc<dyn scitadel_core::ports::Pacer> = Arc::new(
+        SqlitePacer::with_policies(db.clone(), lookup_map, scitadel_http::UNKNOWN_HOST_POLICY)
+            .with_total_cap_map(total_caps),
+    );
     let http = PacedClient::new_default(pacer.clone(), policy)
         .context("build PacedClient for DOI resolution")?;
+
+    // ADR §5: `--url` must be in the SAME publisher bucket as the paper's
+    // DOI-resolved target (we don't block for a *different* publisher that
+    // just happens to be allowlisted). We can't call the Handle API here
+    // because that happens under the pacer inside `save_opened` — instead
+    // we use the publisher-bucket classifier to compare the URL's bucket
+    // with the DOI's publisher label (the same classification the pacer
+    // uses).
+    verify_url_matches_doi_bucket(&http, doi_ref, url, publisher.as_deref())?;
 
     let work = OpenedWork {
         paper_id: paper.id.as_str().to_string(),
@@ -3374,7 +3420,25 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
         publisher,
         article_url: url.to_string(),
     };
-    let report = save_opened(&db, pacer, &http, &browser_cfg, &work)
+
+    // Human-wait: read a line from stdin. The CLI prints a prompt telling
+    // the human to finish any sign-in / bot challenge, then reach the full
+    // text, then hit Enter.
+    println!(
+        "  Opening {} in scitadel's browser tab.\n  Finish any sign-in or bot \
+         challenge; when the full text is showing, press Enter here to save.",
+        url
+    );
+    let signal: HumanSignal<'_> = Box::pin(async {
+        tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+        })
+        .await
+        .ok();
+    });
+
+    let report = save_opened(&db, pacer, &http, &browser_cfg, &work, signal)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -3479,7 +3543,9 @@ fn load_browser_session_config(
         .unwrap_or_default();
     // Seed with the IdP/WAYF/challenge defaults ADR-007 names (they can
     // still be overridden by config, but defaulting to presence rather
-    // than absence is what makes institutional SSO Just Work).
+    // than absence is what makes institutional SSO Just Work). The config
+    // override works because `Allowlist::new` dedupes case-insensitively;
+    // naming a host in config.toml does not create a duplicate.
     for default in [
         "login.eduid.ch",
         "wayf.switch.ch",
@@ -3490,15 +3556,21 @@ fn load_browser_session_config(
             hosts.push(default.to_string());
         }
     }
-    // Seed with every publisher host the shared bucket policy table names;
-    // those are the hosts the ladder already treats as a publisher platform.
+    // Derive publisher hosts from the SHARED bucket policy table — a new
+    // publisher host that lands there automatically becomes reachable from
+    // the browser route too. API hosts (`doi.org`, `api.openalex.org`,
+    // `api.crossref.org`, …) stay in the allowlist deliberately: the
+    // browser never navigates to them, but a published article page
+    // sometimes includes an `img` or an inline fetch to one of them (ORCID
+    // widgets, Crossref reference widgets), and the layer-2 Fetch handler
+    // would then deny that subresource and leave a visible console error.
+    // The ladder's own policies apply, not the tier-4 ones.
     let policy_table = BucketPolicyTable::new();
-    for host in collect_known_publisher_hosts() {
+    for host in policy_table.hosts() {
         if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
             hosts.push(host);
         }
     }
-    let _ = policy_table;
     let extra_args: Vec<String> = section
         .get("extra_args")
         .and_then(|v| v.as_array())
@@ -3514,54 +3586,48 @@ fn load_browser_session_config(
         allowlist: Allowlist::new(hosts),
         extra_args,
         host_map: Vec::new(),
+        // Never populated from the human-edited config: the field exists
+        // for the acceptance test only. See the field's doc comment.
+        test_only_insecure_origins: Vec::new(),
     })
 }
 
+/// Refuse to open `url` when it is in a different publisher bucket than the
+/// paper's DOI resolves into. This is a lightweight sanity check — a hostile
+/// human could still type the right publisher's URL for the wrong paper —
+/// but it catches the common "wrong tab" mistake before Chrome launches.
+///
+/// The actual Handle-API resolution happens later inside `save_opened` under
+/// the pacer; here we only cross-check the URL's bucket against the paper's
+/// publisher classification (the same classifier the ladder uses).
 #[cfg(feature = "browser-session")]
-fn collect_known_publisher_hosts() -> Vec<String> {
-    // The BucketPolicyTable doesn't expose its host list directly; list the
-    // hosts the ADR-007 §4 default table names explicitly here. This is
-    // intentionally duplicated rather than imported privately: a new
-    // publisher host would land in the bucket table first and here second,
-    // which is the direction of migration we want (nothing in the browser
-    // route reaches a host the ladder does not yet know about).
-    [
-        "sciencedirect.com",
-        "pdf.sciencedirectassets.com",
-        "ars.els-cdn.com",
-        "linkinghub.elsevier.com",
-        "api.elsevier.com",
-        "elsevier.com",
-        "arxiv.org",
-        "export.arxiv.org",
-        "biorxiv.org",
-        "medrxiv.org",
-        "api.openalex.org",
-        "openalex.org",
-        "api.crossref.org",
-        "crossref.org",
-        "doi.crossref.org",
-        "api.datacite.org",
-        "datacite.org",
-        "ebi.ac.uk",
-        "europepmc.org",
-        "api.unpaywall.org",
-        "unpaywall.org",
-        "doi.org",
-        "link.springer.com",
-        "api.springernature.com",
-        "springernature.com",
-        "springer.com",
-        "jnm.snmjournals.org",
-        "pubs.acs.org",
-        "pubs.rsc.org",
-        "onlinelibrary.wiley.com",
-        "www.tandfonline.com",
-        "tandfonline.com",
-    ]
-    .iter()
-    .map(|s| (*s).to_string())
-    .collect()
+fn verify_url_matches_doi_bucket(
+    http: &scitadel_http::PacedClient,
+    _doi: &str,
+    url: &str,
+    paper_publisher: Option<&str>,
+) -> Result<()> {
+    let parsed =
+        url::Url::parse(url).map_err(|e| anyhow::anyhow!("--url `{url}` is not a URL: {e}"))?;
+    let url_bucket = http.bucket_for(&parsed);
+    if let Some(pub_label) = paper_publisher {
+        // If the paper's publisher label is set and the URL does not land in
+        // that same bucket, refuse — the human has typed a URL for a
+        // different publisher than the paper's DOI points at.
+        if url_bucket.as_str().eq_ignore_ascii_case(pub_label) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "refusing: `--url` lands in publisher bucket `{}` but paper's DOI \
+             points at publisher `{pub_label}`. Open the publisher's URL for \
+             this paper, or correct the paper's DOI.",
+            url_bucket.as_str()
+        );
+    }
+    // Unknown publisher: we can't cross-check, but the per-request
+    // allowlist in `save_opened` still refuses anything the human didn't
+    // explicitly seed into the config.
+    Ok(())
 }
 
 #[cfg(test)]
