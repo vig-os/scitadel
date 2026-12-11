@@ -1,0 +1,41 @@
+# Workspace-wide clippy policy.
+#
+# ADR-007 §5 and the 2026-12-11 amendment on #255 ruled R1: scitadel's own
+# CDP transport over `--remote-debugging-pipe`, and the cookie-reading CDP
+# commands are **linted out** workspace-wide. There is no legitimate use of
+# `Network.getCookies`, `Network.getAllCookies` or `Storage.getCookies` in
+# scitadel: the browser session never asks for them (cookies stay in the
+# browser), and the ladder never touches CDP at all.
+#
+# `disallowed-types` catches a caller that imports the typed parameter
+# struct from `chromiumoxide_cdp`; `disallowed-methods` catches the
+# sugar method on the `Cdp` client the chromiumoxide crate would offer
+# if it were in use. Either shape is enough: this workspace writes its
+# own CDP transport (R1), so neither path exists today — the ban keeps
+# it that way.
+#
+# The three types below are each `chromiumoxide_cdp` 0.9's generated
+# parameter structs; the paths follow the crate's module layout. If the
+# upstream crate ever renames one, the build fails with a clear message
+# rather than letting a cookie read slip through.
+disallowed-types = [
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::network::GetCookiesParams", reason = "ADR-007 §5 and #255 (R2 (c)): session cookies stay in the browser; no CDP command retrieves them." },
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::network::GetAllCookiesParams", reason = "ADR-007 §5 and #255 (R2 (c)): session cookies stay in the browser; no CDP command retrieves them." },
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::storage::GetCookiesParams", reason = "ADR-007 §5 and #255 (R2 (c)): session cookies stay in the browser; no CDP command retrieves them." },
+]
+
+disallowed-methods = [
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::network::GetCookiesParams::new", reason = "ADR-007 §5 and #255 (R2 (c)): session cookies stay in the browser; no CDP command retrieves them." },
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::network::GetAllCookiesParams::new", reason = "ADR-007 §5 and #255 (R2 (c)): session cookies stay in the browser; no CDP command retrieves them." },
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::storage::GetCookiesParams::new", reason = "ADR-007 §5 and #255 (R2 (c)): session cookies stay in the browser; no CDP command retrieves them." },
+]
+
+# Mirror the `Fetch.requestPaused` and `Target.attachedToTarget` headers
+# escape hatch. Any string method name "Network.getCookies" /
+# "Network.getAllCookies" / "Storage.getCookies" used as a `method` in
+# the pipe transport's `raw()` call would bypass the type-level ban above,
+# but clippy's string lint runs on method calls, not on string literals,
+# so the structural check in [`crate::browser_session::cdp`] is the one
+# that stops a string from slipping through: the transport's `raw()` is
+# `pub(crate)`, every public wrapper is named for the exact command, and
+# none of the three cookie commands has one.

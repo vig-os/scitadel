@@ -15,6 +15,12 @@ readme = "../../README.md"
 name = "scitadel"
 path = "src/main.rs"
 
+[features]
+# ADR-007 §5 / #256 (S4): the tier-4 browser-session route, forwarded from
+# `scitadel-adapters` so `scitadel acquire-browser` is a cargo feature flip
+# rather than a runtime toggle. Off by default.
+browser-session = ["scitadel-adapters/browser-session"]
+
 [dependencies]
 scitadel-core = { path = "../scitadel-core", version = "0.8.0" } # x-release-please-version
 scitadel-db = { path = "../scitadel-db", version = "0.8.0" } # x-release-please-version
@@ -23,6 +29,10 @@ scitadel-scoring = { path = "../scitadel-scoring", version = "0.8.0" } # x-relea
 scitadel-export = { path = "../scitadel-export", version = "0.8.0" } # x-release-please-version
 scitadel-mcp = { path = "../scitadel-mcp", version = "0.8.0" } # x-release-please-version
 scitadel-tui = { path = "../scitadel-tui", version = "0.8.0" } # x-release-please-version
+# #256 (S4) `acquire-browser`: the CLI opens a PacedClient for the DOI
+# resolver call and shares a SqlitePacer ledger with the adapters crate.
+# Pulled in unconditionally; the feature flip is on the adapters side.
+scitadel-http = { path = "../scitadel-http", version = "0.8.0" } # x-release-please-version
 rmcp = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
@@ -33,6 +43,8 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 rpassword = { workspace = true }
+url = { workspace = true }
+toml = "0.8"
 
 [dev-dependencies]
 # The `scan` / `attach` / `gc` integration test seeds a `blobs` row no writer

@@ -9,6 +9,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Tier-4 "save what I opened" browser-session route**
+  ([#256](https://github.com/vig-os/scitadel/issues/256)). ADR-007 §5
+  tier 4 is now wired end-to-end behind a `browser-session` cargo
+  feature (off by default): one human action per work, a dedicated
+  scitadel Chrome profile, and the output lands as `artefacts` with
+  `access_basis = 'subscription_read'` and `auth_context =
+  'session:<publisher>'`.
+  - **No agent entry point** (ADR-007 §6 agent boundary). The only
+    way in is `scitadel acquire-browser --paper <id> --url <url>`
+    from a build compiled with `--features browser-session`. There is
+    no MCP verb; agents cannot trigger browser fetching, choose the
+    URL, pick the browser, or change pacing.
+  - **Transport** (R1 ruling on the browser spike amendment). We
+    drive Chrome over `--remote-debugging-pipe` using scitadel's own
+    CDP transport typed with `chromiumoxide_cdp` /
+    `chromiumoxide_types` — not the `chromiumoxide` crate's
+    `Browser`/`Handler`, not a fork. fd 3/4 are set up with `pipe` +
+    `fcntl(FD_CLOEXEC)` + `pre_exec` `dup2` so the same code works
+    on Linux and macOS. No CDP port is ever opened.
+  - **Allowlist, two layers** (R2 (c) ruling). Chrome starts with
+    `--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE <host>, ..."`
+    (layer 1: nothing off-platform even resolves) and every attached
+    target gets `Fetch.enable` at the Request stage via
+    `Target.setAutoAttach { autoAttach, waitForDebuggerOnStart,
+    flatten }` plus a nested `setAutoAttach` recursion for popups,
+    iframes, workers and service workers (layer 2: per-request
+    origin check). Loopback, RFC 1918, link-local and `.local`
+    hosts deny unconditionally in the per-request check.
+  - **Cookies, headers, raw frames** (ADR-007 §6 cookie-header
+    safety). The typed `Fetch.requestPaused` event struct has no
+    `headers` field, and the transport scrubs incoming frames of any
+    `Cookie` header before the event enters the dispatch channel. A
+    workspace `clippy.toml` with `disallowed-types` and
+    `disallowed-methods` entries refuses every CDP cookie command
+    (`Network.getCookies`, `Network.getAllCookies`, `Storage.getCookies`)
+    at compile time.
+  - **Save the artefacts.** Full text, SI (fetched with in-page
+    `fetch({credentials:'include'})` so the session cookie goes with
+    it), tables (extracted as JSON via a new
+    `scitadel_adapters::html_tables::extract_tables` with rowspan /
+    colspan handling, captions and locator derivation, reusable by
+    S5) and figure references. Every captured body gets a magic-byte
+    check; HTML served in place of the expected PDF reports
+    `needs_browser_challenge` so the CLI tells the human "finish the
+    check in the browser window and re-run".
+  - **Identity.** A post-fetch identity check runs against the
+    paper's title / first-author / year and files an `action_list`
+    item on mismatch. Pacer: `PaceTier::Session` at ≥30s + jitter per
+    work.
+  - Acceptance tests at
+    `crates/scitadel-adapters/tests/browser_session.rs` (gated on
+    `SCITADEL_TEST_CHROME`) cover the redirect-to-non-publisher
+    block (`window.open`, `target=_blank`, service worker's own
+    fetch) with two fixture servers on distinct loopback hosts and
+    assert the saved `artefacts` row's `access_basis` and
+    `auth_context`.
+
 - **OpenAlex title-aware search + DOI → metadata lookup**
   ([#210](https://github.com/vig-os/scitadel/issues/210)). Two additions
   aimed at citation-verification workloads that were forced to leave

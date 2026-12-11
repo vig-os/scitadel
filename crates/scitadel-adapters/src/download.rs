@@ -1685,6 +1685,11 @@ impl PaperDownloader {
             publisher,
             publisher_note: publisher_note.clone(),
             licence,
+            // The HTTP ladder is unauthenticated — the browser-session route
+            // (#256) is the only writer of a real auth context. `None` here
+            // keeps "we did not look" and "no auth" as distinct values on
+            // disk, as the column's own docs require.
+            auth_context: None,
             retrieved_at: now.clone(),
             blob: Some(BlobWrite {
                 sha256: sha256.clone(),
@@ -3820,6 +3825,7 @@ mod tests {
             license_content_version: None,
             license_start: None,
             license_source: None,
+            auth_context: None,
             imported_from: None,
             retrieved_at: NOW.into(),
             missing_on_disk: false,
@@ -4484,6 +4490,7 @@ mod tests {
                     license_content_version: None,
                     license_start: None,
                     license_source: None,
+                    auth_context: None,
                     imported_from: None,
                     retrieved_at: "2026-01-01T00:00:00+00:00".into(),
                     missing_on_disk: false,

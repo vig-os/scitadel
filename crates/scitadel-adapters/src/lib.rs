@@ -1,12 +1,15 @@
 pub mod acquire;
 pub mod acquire_ndjson;
 pub mod arxiv;
+#[cfg(feature = "browser-session")]
+pub mod browser_session;
 pub mod crossref;
 pub mod datacite;
 pub mod download;
 pub mod epo;
 pub mod error;
 pub mod europepmc;
+pub mod html_tables;
 pub mod identity;
 pub mod identity_chain;
 pub mod import_flat;

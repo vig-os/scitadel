@@ -3296,6 +3296,268 @@ fn render_acquire(report: &scitadel_adapters::acquire::AcquireReport) -> String 
     out
 }
 
+// ---------- acquire-browser (ADR-007 §5, #256 S4) ----------
+
+/// `scitadel acquire-browser --paper <id> --url <url>`.
+///
+/// Behind the `browser-session` cargo feature. See
+/// [`scitadel_adapters::browser_session`].
+#[cfg(feature = "browser-session")]
+#[allow(clippy::similar_names)] // `paper`, `pacer`, `papers` are all load-bearing nouns here.
+pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Result<()> {
+    use std::sync::Arc;
+
+    use scitadel_adapters::browser_session::{OpenedWork, save_opened};
+    use scitadel_core::ports::PaperRepository as _;
+    use scitadel_db::sqlite::SqlitePacer;
+    use scitadel_http::{BucketPolicyTable, PacedClient};
+
+    require_project_marker()?;
+    let config = load_config();
+    let db = Database::open(&config.db_path).context("open database")?;
+    db.migrate().context("migration failed")?;
+
+    // Resolve the paper id prefix to a full id, and read the paper's DOI /
+    // title for the post-fetch identity check.
+    let papers = scitadel_db::sqlite::SqlitePaperRepository::new(db.clone());
+    let all = papers.list_all(100_000, 0).context("list papers")?;
+    let paper = resolve_prefix(&all, paper_prefix, |p| p.id.as_str())?;
+    let doi = paper.doi.as_ref().map(|d| d.as_str().to_string());
+    let publisher =
+        doi.as_deref()
+            .and_then(|d| match scitadel_core::publisher::classify_publisher(d) {
+                scitadel_core::publisher::PublisherVerdict::Known { publisher, .. } => {
+                    Some(publisher.label().to_string())
+                }
+                scitadel_core::publisher::PublisherVerdict::Unknown { .. } => None,
+            });
+    let (expected_title, expected_year, expected_first_author) = {
+        let title = paper.title.as_str().to_string();
+        let year = paper.year;
+        let first_author = paper.authors.first().map(|a| a.as_str().to_string());
+        (Some(title), year, first_author)
+    };
+
+    // Browser-session config has to come from the human-edited TOML only.
+    // The reference layout is `acquire.browser.{chrome_path, profile_dir,
+    // allow_hosts}` — if any of those is missing we refuse with a message
+    // that names the path, rather than reading a surprise default.
+    let browser_cfg = load_browser_session_config(&config)?;
+
+    // Share the ladder's pacer: one SQLite ledger for the whole process,
+    // as ADR-007 §4 requires.
+    let policy = BucketPolicyTable::new();
+    let mut lookup_map: std::collections::HashMap<
+        scitadel_core::ports::Bucket,
+        scitadel_core::ports::BucketPolicy,
+    > = std::collections::HashMap::new();
+    for host in browser_cfg.allowlist.hosts() {
+        if let Ok(u) = url::Url::parse(&format!("https://{host}/")) {
+            let route = policy.resolve(&u);
+            lookup_map.insert(route.bucket, route.policy);
+        }
+    }
+    let pacer: Arc<dyn scitadel_core::ports::Pacer> = Arc::new(SqlitePacer::with_policies(
+        db.clone(),
+        lookup_map,
+        scitadel_http::UNKNOWN_HOST_POLICY,
+    ));
+    let http = PacedClient::new_default(pacer.clone(), policy)
+        .context("build PacedClient for DOI resolution")?;
+
+    let work = OpenedWork {
+        paper_id: paper.id.as_str().to_string(),
+        doi,
+        expected_title,
+        expected_first_author,
+        expected_year,
+        publisher,
+        article_url: url.to_string(),
+    };
+    let report = save_opened(&db, pacer, &http, &browser_cfg, &work)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "paper_id": work.paper_id,
+                "fulltext_sha256": report.fulltext_sha256,
+                "fulltext_source_url": report.fulltext_source_url,
+                "si_count": report.si_count,
+                "table_count": report.table_count,
+                "figure_ref_count": report.figure_ref_count,
+                "needs_browser_challenge": report.needs_browser_challenge,
+                "identity_ok": report.identity_ok,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("saved from browser for {}:", work.paper_id);
+        if let Some(sha) = report.fulltext_sha256.as_deref() {
+            println!("  full text: sha256 {}", &sha[..16]);
+        } else if report.needs_browser_challenge {
+            println!(
+                "  full text: a bot challenge got in the way — finish it in the \
+                 browser window and re-run"
+            );
+        } else {
+            println!("  full text: not captured");
+        }
+        println!("  SI files:   {}", report.si_count);
+        println!("  tables:     {}", report.table_count);
+        println!("  figure refs:{}", report.figure_ref_count);
+        if let Some(ok) = report.identity_ok {
+            println!(
+                "  identity:  {}",
+                if ok {
+                    "ok"
+                } else {
+                    "MISMATCH — see `scitadel action_list`"
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "browser-session")]
+fn load_browser_session_config(
+    config: &scitadel_core::config::Config,
+) -> Result<scitadel_adapters::browser_session::BrowserSessionConfig> {
+    use scitadel_adapters::browser_session::{Allowlist, BrowserSessionConfig};
+    use scitadel_http::BucketPolicyTable;
+
+    // The TOML shape: `[acquire.browser]`, keys as named in the struct.
+    // We re-read the config file ourselves so this feature does not force a
+    // schema change on the parent `AcquireConfig` struct (which would ripple
+    // into every project's config.toml when the feature was *off*).
+    let path = config_path_for_db(&config.db_path);
+    if !path.exists() {
+        anyhow::bail!(
+            "browser-session needs `[acquire.browser]` in {}, but the file does not exist",
+            path.display()
+        );
+    }
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("read config {}", path.display()))?;
+    let v: toml::Value = toml::from_str(&raw).context("parse config.toml")?;
+    let section = v
+        .get("acquire")
+        .and_then(|a| a.get("browser"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "browser-session needs an `[acquire.browser]` section in {}",
+                path.display()
+            )
+        })?;
+    let chrome_path: PathBuf = section
+        .get("chrome_path")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("acquire.browser.chrome_path is required"))?;
+    let profile_dir: PathBuf = section
+        .get("profile_dir")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("acquire.browser.profile_dir is required"))?;
+    let mut hosts: Vec<String> = section
+        .get("allow_hosts")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Seed with the IdP/WAYF/challenge defaults ADR-007 names (they can
+    // still be overridden by config, but defaulting to presence rather
+    // than absence is what makes institutional SSO Just Work).
+    for default in [
+        "login.eduid.ch",
+        "wayf.switch.ch",
+        "eduid.ch",
+        "challenges.cloudflare.com",
+    ] {
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(default)) {
+            hosts.push(default.to_string());
+        }
+    }
+    // Seed with every publisher host the shared bucket policy table names;
+    // those are the hosts the ladder already treats as a publisher platform.
+    let policy_table = BucketPolicyTable::new();
+    for host in collect_known_publisher_hosts() {
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+            hosts.push(host);
+        }
+    }
+    let _ = policy_table;
+    let extra_args: Vec<String> = section
+        .get("extra_args")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(BrowserSessionConfig {
+        chrome_path,
+        profile_dir,
+        allowlist: Allowlist::new(hosts),
+        extra_args,
+        host_map: Vec::new(),
+    })
+}
+
+#[cfg(feature = "browser-session")]
+fn collect_known_publisher_hosts() -> Vec<String> {
+    // The BucketPolicyTable doesn't expose its host list directly; list the
+    // hosts the ADR-007 §4 default table names explicitly here. This is
+    // intentionally duplicated rather than imported privately: a new
+    // publisher host would land in the bucket table first and here second,
+    // which is the direction of migration we want (nothing in the browser
+    // route reaches a host the ladder does not yet know about).
+    [
+        "sciencedirect.com",
+        "pdf.sciencedirectassets.com",
+        "ars.els-cdn.com",
+        "linkinghub.elsevier.com",
+        "api.elsevier.com",
+        "elsevier.com",
+        "arxiv.org",
+        "export.arxiv.org",
+        "biorxiv.org",
+        "medrxiv.org",
+        "api.openalex.org",
+        "openalex.org",
+        "api.crossref.org",
+        "crossref.org",
+        "doi.crossref.org",
+        "api.datacite.org",
+        "datacite.org",
+        "ebi.ac.uk",
+        "europepmc.org",
+        "api.unpaywall.org",
+        "unpaywall.org",
+        "doi.org",
+        "link.springer.com",
+        "api.springernature.com",
+        "springernature.com",
+        "springer.com",
+        "jnm.snmjournals.org",
+        "pubs.acs.org",
+        "pubs.rsc.org",
+        "onlinelibrary.wiley.com",
+        "www.tandfonline.com",
+        "tandfonline.com",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
 #[cfg(test)]
 mod bib_diff_tests {
     //! Unit tests for the CLI's `bib diff` plumbing. The pure-logic
@@ -3810,6 +4072,7 @@ mod coverage_action_list_tests {
                 license_content_version: None,
                 license_start: None,
                 license_source: None,
+                auth_context: None,
                 imported_from: None,
                 retrieved_at: NOW.into(),
                 missing_on_disk: false,

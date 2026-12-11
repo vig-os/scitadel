@@ -1541,6 +1541,7 @@ mod tests {
             license_content_version: None,
             license_start: None,
             license_source: None,
+            auth_context: None,
             imported_from: None,
             retrieved_at: NOW.into(),
             missing_on_disk,

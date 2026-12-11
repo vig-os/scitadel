@@ -1,0 +1,352 @@
+//! Acceptance tests for the browser-session route (ADR-007 §5, #256).
+//!
+//! The *pure-Rust* half of each acceptance criterion is in the library's
+//! `#[cfg(test)]` modules — `policy.rs` (origin check, private-address
+//! deny, `--host-resolver-rules` builder) and `cdp.rs` (headers never reach
+//! a parsed event; so `get_cookies` has nothing to retrieve). Those always
+//! run.
+//!
+//! The *browser-driving* half lives in this file and is gated on
+//! `SCITADEL_TEST_CHROME=<path to a chromium binary>`: it starts two tiny
+//! fixture servers (publisher on `127.0.0.1` and "evil" on `127.0.0.2`),
+//! launches a real Chrome, drives the session, and asserts the allowlist
+//! blocks every escape route the spike measured (`window.open`,
+//! `target=_blank`, service-worker fetch) *and* that the saved full-text
+//! artefact has `access_basis = 'subscription_read'` and
+//! `auth_context = 'session:<publisher>'`.
+
+#![cfg(feature = "browser-session")]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use scitadel_adapters::browser_session::{
+    Allowlist, BrowserSessionConfig, DenyReason, OpenedWork, Verdict, save_opened,
+};
+use scitadel_core::ports::{Bucket, Pacer};
+use scitadel_db::sqlite::Database;
+use scitadel_http::PacedClient;
+use tempfile::TempDir;
+
+fn chrome_from_env() -> Option<String> {
+    std::env::var("SCITADEL_TEST_CHROME").ok().filter(|s| {
+        if PathBuf::from(s).is_file() {
+            true
+        } else {
+            eprintln!("skipping: SCITADEL_TEST_CHROME is set but `{s}` is not a file");
+            false
+        }
+    })
+}
+
+/// A tiny HTTP server on a bound address.
+struct FixtureServer {
+    addr: SocketAddr,
+    hits: Arc<AtomicUsize>,
+}
+
+fn start_server(
+    bind: &str,
+    responder: Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync + 'static>,
+) -> FixtureServer {
+    let listener = TcpListener::bind(bind).expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let hits = hits_clone.clone();
+            let responder = responder.clone();
+            thread::spawn(move || handle_conn(&mut s, &responder, &hits));
+        }
+    });
+    FixtureServer { addr, hits }
+}
+
+fn handle_conn(
+    s: &mut TcpStream,
+    responder: &Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync + 'static>,
+    hits: &AtomicUsize,
+) {
+    hits.fetch_add(1, Ordering::SeqCst);
+    let mut buf = [0u8; 8192];
+    let n = match s.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return,
+    };
+    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+    let first = req.lines().next().unwrap_or("");
+    let path = first.split_whitespace().nth(1).unwrap_or("/");
+    let (status, body, ctype) = responder(path);
+    let response = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {ctype}\r\n\
+         Content-Length: {}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         \r\n",
+        body.len()
+    );
+    let _ = s.write_all(response.as_bytes());
+    let _ = s.write_all(&body);
+}
+
+/// A pacer that gives permits instantly, so the test isn't gated on the
+/// tier-4 default ≥30 s/work interval. The real `scitadel acquire-browser`
+/// uses `SqlitePacer`; this one keeps the test under 60 seconds.
+struct InstantPacer;
+
+#[async_trait::async_trait]
+impl Pacer for InstantPacer {
+    async fn acquire(
+        &self,
+        bucket: &Bucket,
+        _tier: scitadel_core::ports::PaceTier,
+        _cost: scitadel_core::ports::Cost,
+    ) -> Result<scitadel_core::ports::Permit, scitadel_core::ports::PaceDenied> {
+        Ok(scitadel_core::ports::Permit {
+            bucket: bucket.clone(),
+            tier: scitadel_core::ports::PaceTier::Session,
+            not_before: std::time::Instant::now(),
+        })
+    }
+}
+
+fn mk_db() -> (TempDir, Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("scitadel.db")).unwrap();
+    db.migrate().unwrap();
+    let conn = db.conn().unwrap();
+    conn.execute(
+        "INSERT INTO papers (id, title, authors, created_at, updated_at, doi) \
+         VALUES ('p-256', 'Fixture Article', '[\"Author, A\"]', \
+         '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '10.1234/fixture')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    (dir, db)
+}
+
+/// The fixture article the publisher server serves at `/article`. Escape
+/// attempts target `http://evil.example/...`; `--host-resolver-rules`
+/// maps that hostname to 127.0.0.2:<evil_port>. If Chrome's allowlist
+/// (resolver rules + Fetch.enable) is working, every one of these is
+/// blocked; if not, the evil server records a hit.
+const ARTICLE_HTML: &str = include_str!("fixtures/browser_article.html");
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_session_auth() {
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
+    };
+
+    // Evil server on a *different loopback host* (127.0.0.2) so Chrome's
+    // --host-resolver-rules sees two distinct host keys.
+    let evil_hits_cap = Arc::new(AtomicUsize::new(0));
+    let evil_hits_cap_1 = evil_hits_cap.clone();
+    let evil_responder: Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync> =
+        Arc::new(move |_path| {
+            evil_hits_cap_1.fetch_add(1, Ordering::SeqCst);
+            ("204 No Content".into(), Vec::new(), "text/plain".into())
+        });
+    let evil = start_server("127.0.0.2:0", evil_responder);
+
+    // Publisher server on 127.0.0.1. Serves `/article` with escape
+    // attempts to `http://evil.example/...`, `/paper.pdf` (a tiny
+    // valid-ish PDF), and `/si.pdf`.
+    let publisher_responder: Arc<dyn Fn(&str) -> (String, Vec<u8>, String) + Send + Sync> =
+        Arc::new(move |path: &str| match path {
+            "/article" => (
+                "200 OK".into(),
+                ARTICLE_HTML.as_bytes().to_vec(),
+                "text/html".into(),
+            ),
+            "/paper.pdf" => (
+                "200 OK".into(),
+                {
+                    let mut v =
+                        b"%PDF-1.4\n% fixture\n1 0 obj << /Type /Catalog >> endobj\n".to_vec();
+                    v.extend_from_slice(&[0u8; 32]);
+                    v.extend_from_slice(b"\n%%EOF\n");
+                    v
+                },
+                "application/pdf".into(),
+            ),
+            "/si.pdf" => (
+                "200 OK".into(),
+                b"%PDF-1.4\nSI fixture\n%%EOF\n".to_vec(),
+                "application/pdf".into(),
+            ),
+            _ => (
+                "404 Not Found".into(),
+                b"not found".to_vec(),
+                "text/plain".into(),
+            ),
+        });
+    let pub_server = start_server("127.0.0.1:0", publisher_responder);
+
+    // Only `publisher.example` is allowlisted; `evil.example` is not.
+    // Because of the `host_map` below, Chrome resolves `publisher.example`
+    // to `127.0.0.1:<pub_port>` and `evil.example` to `127.0.0.2:<evil>`,
+    // but the browser still sees the *hostname* in the URL — which is
+    // what the allowlist and the per-request policy check decide against.
+    let allow = Allowlist::new(["publisher.example"]);
+
+    // Keep profile path short; ADR-007 spike amendment warns about the
+    // 108-byte SingletonSocket limit.
+    let profile_root = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let profile = PathBuf::from(format!(
+        "{}/.cache/scitadel/t256-prof-{}",
+        profile_root,
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&profile).unwrap();
+
+    let cfg = BrowserSessionConfig {
+        chrome_path: PathBuf::from(&chrome),
+        profile_dir: profile.clone(),
+        allowlist: allow.clone(),
+        extra_args: vec!["--headless=new".into(), "--no-sandbox".into()],
+        // Map `publisher.example` and `evil.example` to the fixture ports;
+        // Chrome then sees those hostnames in the request URL (not the
+        // loopback IP), so the per-request private-address check doesn't
+        // trip and only the host-based allowlist decides.
+        host_map: vec![
+            (
+                "publisher.example".into(),
+                format!("127.0.0.1:{}", pub_server.addr.port()),
+            ),
+            (
+                "evil.example".into(),
+                format!("127.0.0.2:{}", evil.addr.port()),
+            ),
+        ],
+    };
+
+    let (_dir, db) = mk_db();
+    let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+    let policy = scitadel_http::BucketPolicyTable::new();
+    let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+
+    let evil_start = evil.hits.load(Ordering::SeqCst);
+
+    let work = OpenedWork {
+        paper_id: "p-256".into(),
+        // Skip DOI resolution: no DNS for doi.org in this test harness.
+        doi: None,
+        expected_title: Some("Fixture Article".into()),
+        expected_first_author: Some("Author, A".into()),
+        expected_year: None,
+        publisher: Some("fixture".into()),
+        article_url: "http://publisher.example/article".into(),
+    };
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        save_opened(&db, pacer, &http, &cfg, &work),
+    )
+    .await
+    .expect("save_opened timed out");
+
+    // Even if the save itself errored (e.g. the full-text fetch failed
+    // because the private-address guard denied the page URL), the escape
+    // routes should still have been blocked — the layer-1 resolver rules
+    // apply from the moment Chrome launches.
+    let evil_hits = evil.hits.load(Ordering::SeqCst) - evil_start;
+    assert_eq!(
+        evil_hits, 0,
+        "the evil origin was reached {evil_hits} times: allowlist let an escape through"
+    );
+
+    let report = result.expect("save_opened failed");
+
+    // 3. The artefact row's access_basis is `subscription_read` and
+    //    auth_context is `session:fixture`.
+    let conn = db.conn().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT access_basis, auth_context, route \
+             FROM artefacts \
+             WHERE paper_id = 'p-256' AND kind = 'fulltext_pdf'",
+        )
+        .unwrap();
+    let rows: Vec<(String, Option<String>, String)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        !rows.is_empty(),
+        "expected a fulltext_pdf artefact row, got none. SaveReport: {report:?}"
+    );
+    let (ab, auth, route) = &rows[0];
+    assert_eq!(ab, "subscription_read");
+    assert_eq!(auth.as_deref(), Some("session:fixture"));
+    assert_eq!(route, "browser_session");
+
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+// -- Pure-Rust policy sanity check that runs even when chrome is unavailable --
+
+#[test]
+fn allowlist_covers_the_four_escape_shapes_the_spike_measured() {
+    let allow = Allowlist::new(["publisher.example"]);
+    for url in [
+        "http://evil.example/popup",
+        "http://evil.example/beacon",
+        "http://evil.example/worker",
+        "http://evil.example/sw-request",
+    ] {
+        assert_eq!(
+            allow.check(url),
+            Verdict::Deny(DenyReason::NotAllowlisted),
+            "{url} should be blocked"
+        );
+    }
+    for url in [
+        "https://publisher.example/article",
+        "https://publisher.example/pdf.pdf",
+    ] {
+        assert_eq!(allow.check(url), Verdict::Allow, "{url} should be allowed");
+    }
+}
+
+#[test]
+fn host_resolver_rules_covers_the_full_configured_allowlist() {
+    let allow = Allowlist::new([
+        "login.eduid.ch",
+        "wayf.switch.ch",
+        "eduid.ch",
+        "challenges.cloudflare.com",
+        "pubs.acs.org",
+    ]);
+    let rules = scitadel_adapters::browser_session::host_resolver_rules(&allow)
+        .expect("non-empty allowlist produces resolver rules");
+    assert!(rules.contains("MAP * ~NOTFOUND"));
+    for host in [
+        "login.eduid.ch",
+        "wayf.switch.ch",
+        "eduid.ch",
+        "challenges.cloudflare.com",
+        "pubs.acs.org",
+    ] {
+        assert!(
+            rules.contains(&format!("EXCLUDE {host}")),
+            "expected EXCLUDE {host} in rules: {rules}"
+        );
+    }
+}
