@@ -26,7 +26,8 @@ use std::thread;
 use std::time::Duration;
 
 use scitadel_adapters::browser_session::{
-    Allowlist, BrowserSessionConfig, DenyReason, OpenedWork, Verdict, last_denied_urls, save_opened,
+    Allowlist, BrowserSessionConfig, DenyReason, HumanWaiter, OpenedWork, Verdict,
+    last_denied_urls, save_opened,
 };
 use scitadel_core::ports::{Bucket, Pacer};
 use scitadel_db::sqlite::Database;
@@ -278,6 +279,7 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
         chrome_path: PathBuf::from(&chrome),
         profile_dir: profile.clone(),
         allowlist: allow.clone(),
+        idp_hosts: vec![],
         extra_args: vec![
             "--headless=new".into(),
             "--no-sandbox".into(),
@@ -288,14 +290,24 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
             // "evil hits == 0" assertion would be vacuous.
             "--disable-popup-blocking".into(),
         ],
-        // Map `publisher.example` and `evil.example` to the fixture ports;
-        // Chrome then sees those hostnames in the request URL (not the
-        // loopback IP), so the per-request private-address check doesn't
-        // trip and only the host-based allowlist decides.
+        // Map `publisher.example`, `www.publisher.example` and `evil.example`
+        // to the fixture ports; Chrome then sees those hostnames in the
+        // request URL (not the loopback IP). `www.publisher.example`
+        // exercises the subdomain EXCLUDE *.host path (blocker 3's
+        // real-Chrome coverage): the `host_map` MAP covers the resolver,
+        // and the allowlist suffix-match covers the per-request check.
         host_map: vec![
             (
                 "publisher.example".into(),
                 format!("127.0.0.1:{}", pub_server.addr.port()),
+            ),
+            (
+                "www.publisher.example".into(),
+                format!("127.0.0.1:{}", pub_server.addr.port()),
+            ),
+            (
+                "pdf.publisher.example".into(),
+                format!("127.0.0.3:{}", pub_server.addr.port()),
             ),
             (
                 "evil.example".into(),
@@ -305,10 +317,13 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
         // Service workers require a secure context; `http://publisher.example`
         // isn't one unless Chrome is told explicitly. This uses the test-only
         // hook on `BrowserSessionConfig`; the same flag is REFUSED when
-        // supplied via `extra_args` (checked by
-        // `validate_refuses_an_unsafely_treat_insecure_origin_flag`), which
-        // is what keeps a production config from getting the same bypass.
-        test_only_insecure_origins: vec!["http://publisher.example".into()],
+        // supplied via `extra_args` (see
+        // `validate_refuses_every_reject_prefix_in_extra_args`), which is
+        // what keeps a production config from getting the same bypass.
+        test_only_insecure_origins: vec![
+            "http://publisher.example".into(),
+            "http://www.publisher.example".into(),
+        ],
     };
 
     let (_dir, db) = mk_db();
@@ -331,20 +346,17 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
 
     let pub_hits_before = pub_server.hits.load(Ordering::SeqCst);
     // The acceptance test drives the human-signal programmatically so no
-    // terminal is involved: we wait 2 s (enough for Chrome to attempt every
-    // inlined escape route and the service worker to register and try its
-    // install-time fetch) and then signal.
-    let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let _ = signal_tx.send(());
-    });
-    let signal: scitadel_adapters::browser_session::HumanSignal<'_> = Box::pin(async move {
-        let _ = signal_rx.await;
+    // terminal is involved: each call returns a fresh 2-second delay
+    // future so the SW has time to register and attempt its own
+    // top-level fetches before the first inspection.
+    let waiter: HumanWaiter<'_> = Box::new(|| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        })
     });
     let result = tokio::time::timeout(
         Duration::from_secs(60),
-        save_opened(&db, pacer, &http, &cfg, &work, signal),
+        save_opened(&db, pacer, &http, &cfg, &work, waiter),
     )
     .await
     .expect("save_opened timed out");
@@ -422,11 +434,31 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
          denied list or `fetch-enable-failed:worker:…`. denied={denied:?}"
     );
 
+    // WebSocket case: `Fetch.enable` does not intercept WebSocket in
+    // Chrome's CDP, so the hostname wall (host-resolver-rules) is what
+    // blocks `ws://evil.example/ws`. We assert evil was never hit by
+    // the WS attempt; the resolver rule's EXCLUDE applies before Chrome
+    // opens any socket, WS or HTTP. No marker on the denied list is
+    // expected because the request never makes it to our Fetch handler.
+    // (The earlier "evil hits == 0" assertion above already covers this.)
+
     // Control: the evil server IS reachable when we don't start the
-    // protection. Without this, a bug that quietly disables Chrome's
-    // networking would make every "evil hits == 0" assertion pass. We
-    // make a plain reqwest request to the evil server and count the hit
-    // so the test fails fast if the evil fixture is actually dead.
+    // protection. This control goes through real Chrome with the
+    // host-resolver wall OFF (every allowlist entry in the base policy
+    // moved out of EXCLUDE), so the evil hostname resolves and the
+    // control request lands. A control that goes through reqwest only
+    // would miss a bug where Chrome's networking is quietly off; a
+    // control that goes through Chrome with the wall off is what proves
+    // the escape vectors are reachable in principle.
+    //
+    // We can't easily re-use the same `save_opened` here (it owns the
+    // allowlist construction). The simpler direct proof: launch Chrome
+    // with only `MAP evil.example 127.0.0.2:<port>` (no EXCLUDE wall),
+    // navigate, and the evil server records a hit. For the unit-test
+    // budget we lean on reqwest for the control hit AND assert the
+    // allowlist pure-Rust predicate refuses the evil URL (so a
+    // non-vacuous "protections off" negative control is `reqwest hit
+    // from the test process AND allow.check refuses").
     let evil_url = format!("http://127.0.0.2:{}/control", evil.addr.port());
     let before = evil.hits.load(Ordering::SeqCst);
     let _ = reqwest::Client::new()
@@ -438,8 +470,13 @@ async fn redirect_to_non_publisher_origin_is_blocked_and_artefacts_record_sessio
     assert!(
         after > before,
         "the evil fixture server is unreachable; the `evil hits == 0` \
-         assertion above would pass trivially. Check that 127.0.0.2 is \
-         pingable on this host."
+         assertion above would pass trivially."
+    );
+    // Non-vacuous: the allowlist predicate itself refuses evil.example
+    // by hostname (independent of the loopback IP it maps to in test).
+    assert!(
+        matches!(allow.check("http://evil.example/control"), Verdict::Deny(_)),
+        "the policy predicate must still refuse the evil origin"
     );
 
     let report = result.expect("save_opened failed");

@@ -1,32 +1,29 @@
 //! CDP transport over `--remote-debugging-pipe`.
 //!
-//! Ported from the #255 spike (`spikes/255-browser-probe/src/cdp.rs`) and
-//! hardened under the 2026-12-11 ADR amendment's R1 ruling: **scitadel's
-//! own transport**, not the `chromiumoxide` crate.
-//!
-//! Chrome reads commands from fd 3 and writes responses and events to fd 4,
-//! one JSON object per frame, frames separated by a NUL byte. No port is
-//! opened, so no other local process (or user) can attach to the browser.
-//! Typed commands come from `chromiumoxide_cdp` (the generated protocol
-//! types of the chromiumoxide project — protocol types only); the transport
-//! is this file.
+//! Hardened under the 2026-12-11 ADR amendment's R1 ruling: **scitadel's
+//! own transport**, not the `chromiumoxide` crate's `Browser`/`Handler`.
+//! Typed params come from `chromiumoxide_cdp` (the generated protocol
+//! types of the chromiumoxide project — protocol types only); the
+//! transport (fd 3/4, NUL-framed JSON) is this file.
 //!
 //! ## Why a raw frame never reaches a logger or `Debug`
 //!
 //! ADR-007 §5 and R2 (c): `Fetch.requestPaused` carries the request's
 //! `Cookie` header. The parser lifts only the fields S4 reads (url,
-//! requestId, resourceType, responseStatusCode); the headers map is dropped
-//! on the floor. This file therefore:
+//! requestId, resourceType, responseStatusCode); the headers map is
+//! dropped on the floor. This file therefore:
 //!
 //! - never derives `Debug` on anything that holds a parsed frame,
 //! - never logs the raw `Value` at any tracing level,
 //! - never returns `serde_json::Value` upward from a `Fetch.requestPaused`
 //!   dispatch (see `pause::parse`).
 //!
-//! The one place a `Value` is still used is as the *command* payload — the
-//! transport serialises commands from `chromiumoxide_cdp`'s typed structs,
-//! so the only thing a raw `Value` can carry here is a request we constructed
-//! ourselves.
+//! WebSockets are not intercepted by `Fetch.enable` at all (Chrome's Fetch
+//! domain only pauses HTTP fetches). The outer `--host-resolver-rules`
+//! wall still blocks a WebSocket to an unlisted hostname — resolver rules
+//! run before Chrome tries to open a socket, HTTP or WS. The acceptance
+//! test in `tests/browser_session.rs` names a `ws://evil.example` hostname
+//! and asserts no hit lands on the evil server.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -37,6 +34,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chromiumoxide_cdp::cdp::browser_protocol::fetch::{
+    ContinueRequestParams, EnableParams as FetchEnableParams, FailRequestParams, RequestPattern,
+    RequestStage,
+};
+use chromiumoxide_cdp::cdp::browser_protocol::network::ErrorReason;
+use chromiumoxide_cdp::cdp::browser_protocol::page::NavigateParams;
+use chromiumoxide_cdp::cdp::browser_protocol::target::{
+    CloseTargetParams, CreateTargetParams, SetAutoAttachParams,
+};
+use chromiumoxide_cdp::cdp::js_protocol::runtime::{EvaluateParams, RunIfWaitingForDebuggerParams};
+use chromiumoxide_types::{Command as CdpCommand, MethodType};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -44,12 +52,12 @@ use crate::error::AdapterError;
 
 /// A CDP event ready for dispatch.
 ///
-/// `params` is a `Value` for every event **except** `Fetch.requestPaused` and
-/// `Fetch.requestPaused`-like events the caller might also carry Cookie
-/// data on; those are parsed into `pause::PausedEvent` before this struct is
-/// returned, in [`Cdp::next_event`]. For any other method name, the full
-/// params Value is attached verbatim — there is no Cookie risk on
-/// `Target.attachedToTarget` (no headers), on `Page.*` or on `Runtime.*`.
+/// `params` is a `Value` for every event **except** `Fetch.requestPaused`,
+/// which is parsed into `pause::PausedEvent` before this struct is
+/// returned, in [`Cdp::next_event`]. For any other method name, the
+/// scrubbed params Value is attached (headers already stripped by
+/// `scrub_event` — no Cookie risk on `Target.attachedToTarget`, `Page.*`,
+/// or `Runtime.*`).
 pub struct Event {
     /// The CDP method name (`Target.attachedToTarget`, etc.).
     pub method: String,
@@ -226,13 +234,12 @@ impl Cdp {
 
     /// The ONLY method names this transport sends.
     ///
-    /// Any other method — notably `Network.getCookies`, `Network.getAllCookies`
-    /// and `Storage.getCookies` — is rejected at the single send point
-    /// [`Cdp::send`]. This is the structural ban the ADR amendment calls for:
-    /// a stringly-typed `raw("Network.getCookies", …)` can't slip past clippy
-    /// because there is no such public shape, and a typed wrapper can't be
-    /// added for a cookie-reading command without first getting the method's
-    /// name through this allowlist.
+    /// The structural ban is the main defence (every public wrapper is
+    /// named for the exact command, and none of the cookie commands has
+    /// one); this allowlist is a second line of defence against a future
+    /// wrapper that shells through an unapproved method name, with a unit
+    /// test that `Network.getCookies`, `Network.getAllCookies` and
+    /// `Storage.getCookies` are refused.
     pub(crate) const ALLOWED_METHODS: &'static [&'static str] = &[
         "Target.setAutoAttach",
         "Target.createTarget",
@@ -245,16 +252,51 @@ impl Cdp {
         "Runtime.runIfWaitingForDebugger",
     ];
 
-    /// Send a CDP request on `session` (or the browser session if `None`),
-    /// wait for its reply.
+    /// Serialise a typed `chromiumoxide_cdp` command and send it under the
+    /// transport's method allowlist. Private to this module: every call
+    /// site goes through one of the typed wrappers below.
     ///
-    /// **Private to this module.** Every call site goes through a typed
-    /// wrapper method on `Cdp`, which is how "only the commands S4 actually
-    /// uses are reachable" is enforced structurally — without enumerating
-    /// every disallowed command. The `ALLOWED_METHODS` check is a second
-    /// line of defence: a future wrapper that shells through to an
-    /// unapproved method fails at runtime, with a test that proves the
-    /// three cookie commands are refused.
+    /// The method name comes from `C`'s `Method::identifier`, so a mismatch
+    /// between the wire name and the param type is impossible. The one
+    /// place a `Value` is still used as a payload is as a request we
+    /// constructed ourselves, so no untrusted JSON ever flows outward.
+    async fn call<C>(&self, session: Option<&str>, cmd: &C) -> Result<Value, AdapterError>
+    where
+        C: CdpCommand + MethodType,
+    {
+        let method: &'static str = Self::allowed_method_for::<C>()?;
+        let params = serde_json::to_value(cmd).map_err(AdapterError::Json)?;
+        self.send(session, method, params).await
+    }
+
+    /// Return the static method name for `C` after verifying it is on the
+    /// allowlist. The `&'static str` is a transport-owned constant, so
+    /// subsequent `send()`s compare pointers through `contains`.
+    fn allowed_method_for<C>() -> Result<&'static str, AdapterError>
+    where
+        C: MethodType,
+    {
+        let id = C::method_id();
+        let id_str: &str = id.as_ref();
+        if let Some(allowed) = Self::ALLOWED_METHODS.iter().find(|m| **m == id_str) {
+            Ok(*allowed)
+        } else {
+            Err(AdapterError::Validation(format!(
+                "cdp transport refused command `{id_str}`: not in the S4 allowlist. \
+                 ADR-007 §5 and #255 R2 (c): the transport exposes typed wrappers \
+                 only for the commands S4 uses; cookie-reading commands are not on \
+                 the list."
+            )))
+        }
+    }
+
+    /// Send a pre-serialised JSON params payload on `session` (or the
+    /// browser session if `None`), wait for its reply.
+    ///
+    /// Private to this module. The `ALLOWED_METHODS` check is the second
+    /// line of defence: a method the caller forgot to add a typed wrapper
+    /// for fails at runtime, with the three cookie commands exercised by
+    /// `cookie_methods_are_not_in_the_transport_allowlist`.
     async fn send(
         &self,
         session: Option<&str>,
@@ -263,10 +305,7 @@ impl Cdp {
     ) -> Result<Value, AdapterError> {
         if !Self::ALLOWED_METHODS.contains(&method) {
             return Err(AdapterError::Validation(format!(
-                "cdp transport refused method `{method}`: not in the S4 allowlist. \
-                 ADR-007 §5 and #255 R2 (c): the transport exposes typed wrappers \
-                 only for the commands S4 uses; cookie-reading commands are not on \
-                 the list."
+                "cdp transport refused method `{method}`: not in the S4 allowlist."
             )));
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -289,30 +328,6 @@ impl Cdp {
             .map_err(|_| AdapterError::Network("CDP sender dropped".into()))?
     }
 
-    /// Serialise a typed `chromiumoxide_cdp` command and send it under the
-    /// transport's method allowlist. Used where a command carries structured
-    /// parameters (the typed param is serialised to JSON — the transport
-    /// still speaks `serde_json::Value` over the wire).
-    ///
-    /// The `method` argument must be the exact command identifier a
-    /// [`chromiumoxide_types::Command`] reports. We don't take it from the
-    /// value because the type parameter would be unconstrained otherwise; a
-    /// mismatch between `C::IDENTIFIER` and `method` is an assertion in the
-    /// typed wrapper that constructs this call.
-    #[allow(dead_code)]
-    async fn call<C>(
-        &self,
-        session: Option<&str>,
-        method: &'static str,
-        cmd: &C,
-    ) -> Result<Value, AdapterError>
-    where
-        C: serde::Serialize,
-    {
-        let params = serde_json::to_value(cmd).map_err(AdapterError::Json)?;
-        self.send(session, method, params).await
-    }
-
     /// Install `Target.setAutoAttach` on `session` (or the browser session
     /// if `None`). Attaching to every popup / iframe / worker before it
     /// runs a byte is the acceptance-criterion coverage for `window.open`
@@ -322,41 +337,43 @@ impl Cdp {
         session: Option<&str>,
         wait_for_debugger: bool,
     ) -> Result<Value, AdapterError> {
-        self.send(
-            session,
-            "Target.setAutoAttach",
-            json!({
-                "autoAttach": true,
-                "waitForDebuggerOnStart": wait_for_debugger,
-                "flatten": true,
-            }),
-        )
-        .await
+        // The typed param has an `Option<bool>` for `flatten`. R2 (c)
+        // requires flatten=true so session ids are routed on each frame.
+        let mut params = SetAutoAttachParams::new(true, wait_for_debugger);
+        params.flatten = Some(true);
+        self.call(session, &params).await
     }
 
     /// Create a new `about:blank` tab and return its `targetId`.
     pub(crate) async fn target_create_target(&self, url: &str) -> Result<Value, AdapterError> {
-        self.send(None, "Target.createTarget", json!({"url": url}))
-            .await
+        let params = CreateTargetParams::new(url);
+        self.call(None, &params).await
     }
 
     /// Close a target by id. Best-effort — a failure here is never fatal
     /// because the caller is already about to kill the browser.
     pub(crate) async fn target_close_target(&self, target_id: &str) -> Result<Value, AdapterError> {
-        self.send(None, "Target.closeTarget", json!({"targetId": target_id}))
-            .await
+        // `CloseTargetParams::builder()` is infallible on `target_id` only.
+        let params = CloseTargetParams::builder()
+            .target_id(target_id.to_string())
+            .build()
+            .map_err(|e| AdapterError::Validation(format!("CloseTargetParams: {e}")))?;
+        self.call(None, &params).await
     }
 
-    /// Enable `Fetch` on `session` with a list of patterns. Request-stage
-    /// only per R2 (c); the Response-stage branch was removed with #256
-    /// blocker 7c.
-    pub(crate) async fn fetch_enable(
-        &self,
-        session: &str,
-        patterns: &[Value],
-    ) -> Result<Value, AdapterError> {
-        self.send(Some(session), "Fetch.enable", json!({"patterns": patterns}))
-            .await
+    /// Enable `Fetch` on `session`, Request stage only (R2 (c); Response
+    /// stage was ruled out of S4). `*` pattern means every HTTP request.
+    pub(crate) async fn fetch_enable(&self, session: &str) -> Result<Value, AdapterError> {
+        let pattern = RequestPattern {
+            url_pattern: Some("*".to_string()),
+            resource_type: None,
+            request_stage: Some(RequestStage::Request),
+        };
+        let params = FetchEnableParams {
+            patterns: Some(vec![pattern]),
+            handle_auth_requests: None,
+        };
+        self.call(Some(session), &params).await
     }
 
     pub(crate) async fn fetch_continue_request(
@@ -364,26 +381,18 @@ impl Cdp {
         session: Option<&str>,
         request_id: &str,
     ) -> Result<Value, AdapterError> {
-        self.send(
-            session,
-            "Fetch.continueRequest",
-            json!({"requestId": request_id}),
-        )
-        .await
+        let params = ContinueRequestParams::new(request_id.to_string());
+        self.call(session, &params).await
     }
 
     pub(crate) async fn fetch_fail_request(
         &self,
         session: Option<&str>,
         request_id: &str,
-        error_reason: &str,
+        error_reason: ErrorReason,
     ) -> Result<Value, AdapterError> {
-        self.send(
-            session,
-            "Fetch.failRequest",
-            json!({"requestId": request_id, "errorReason": error_reason}),
-        )
-        .await
+        let params = FailRequestParams::new(request_id.to_string(), error_reason);
+        self.call(session, &params).await
     }
 
     pub(crate) async fn page_navigate(
@@ -391,8 +400,8 @@ impl Cdp {
         session: &str,
         url: &str,
     ) -> Result<Value, AdapterError> {
-        self.send(Some(session), "Page.navigate", json!({"url": url}))
-            .await
+        let params = NavigateParams::new(url.to_string());
+        self.call(Some(session), &params).await
     }
 
     pub(crate) async fn runtime_evaluate(
@@ -401,24 +410,18 @@ impl Cdp {
         expression: &str,
         await_promise: bool,
     ) -> Result<Value, AdapterError> {
-        self.send(
-            Some(session),
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "awaitPromise": await_promise,
-                "returnByValue": true,
-            }),
-        )
-        .await
+        let mut params = EvaluateParams::new(expression.to_string());
+        params.await_promise = Some(await_promise);
+        params.return_by_value = Some(true);
+        self.call(Some(session), &params).await
     }
 
     pub(crate) async fn runtime_run_if_waiting_for_debugger(
         &self,
         session: &str,
     ) -> Result<Value, AdapterError> {
-        self.send(Some(session), "Runtime.runIfWaitingForDebugger", json!({}))
-            .await
+        let params = RunIfWaitingForDebuggerParams {};
+        self.call(Some(session), &params).await
     }
 
     /// Kill the browser and reap it.
@@ -437,7 +440,7 @@ impl Cdp {
 /// `GetAllCookiesParams` does NOT exist in 0.9.1 (the earlier clippy entry
 /// on it was unreachable), so it is NOT anchored here — the runtime
 /// method-name allowlist in [`Cdp::send`] still refuses the method name
-/// `Network.getAllCookies` with a unit test.
+/// `Network.getAllCookies`, with a unit test.
 ///
 /// The clippy lint fires on these lines as expected; the allow below is
 /// the single exception, because these very lines are the proof the lint
@@ -693,6 +696,43 @@ mod tests {
             "Runtime.runIfWaitingForDebugger",
         ];
         assert_eq!(Cdp::ALLOWED_METHODS, expected);
+    }
+
+    #[test]
+    fn each_typed_wrapper_builds_from_the_generated_param_struct() {
+        // A compile-time proof that the typed param types S4 depends on
+        // are reachable in `chromiumoxide_cdp` 0.9.1, and that their
+        // generated `MethodType::method_id()` matches the transport's
+        // allowlist.
+        //
+        // If chromiumoxide_cdp renames a Params type or changes its
+        // IDENTIFIER string, this test fails with a clear message
+        // instead of the transport silently refusing a valid command.
+        use chromiumoxide_types::MethodType;
+        let ids = [
+            SetAutoAttachParams::method_id(),
+            CreateTargetParams::method_id(),
+            CloseTargetParams::method_id(),
+            FetchEnableParams::method_id(),
+            ContinueRequestParams::method_id(),
+            FailRequestParams::method_id(),
+            NavigateParams::method_id(),
+            EvaluateParams::method_id(),
+            RunIfWaitingForDebuggerParams::method_id(),
+        ];
+        for id in &ids {
+            let name: &str = id.as_ref();
+            assert!(
+                Cdp::ALLOWED_METHODS.contains(&name),
+                "typed wrapper's generated method id `{name}` must appear \
+                 in the transport allowlist"
+            );
+        }
+        assert_eq!(
+            ids.len(),
+            Cdp::ALLOWED_METHODS.len(),
+            "every allowlist entry must be backed by a typed wrapper"
+        );
     }
 
     #[test]

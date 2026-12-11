@@ -72,6 +72,16 @@ pub struct ExtractedTable {
     /// one entry per cell, plus `<table>`-adjacent `<small>`/`<aside>` the
     /// publisher put there.
     pub footnotes: Vec<String>,
+    /// `true` when the extractor hit the [`MAX_TOTAL_CELLS`] cap and
+    /// stopped placing cells. Visible to the UI so a truncation reads
+    /// as data loss rather than a silently short table.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !v
 }
 
 /// One cell in [`ExtractedTable`].
@@ -110,18 +120,29 @@ fn is_one(v: &u32) -> bool {
 pub fn extract_tables(html: &str) -> Vec<ExtractedTable> {
     let doc = Html::parse_document(html);
     let mut out = Vec::new();
+    // Shared across the run so a page of a thousand tiny tables cannot
+    // sum past [`MAX_TOTAL_CELLS`] either.
+    let mut budget = CellBudget::new(MAX_TOTAL_CELLS);
     for (ix, table) in doc.select(table_sel()).enumerate() {
-        if let Some(t) = extract_one(table, ix + 1) {
+        if let Some(t) = extract_one(table, ix + 1, &mut budget) {
             out.push(t);
+        }
+        if budget.exhausted() {
+            // Subsequent tables would be entirely truncated; stop.
+            break;
         }
     }
     out
 }
 
-fn extract_one(table: ElementRef<'_>, index: usize) -> Option<ExtractedTable> {
+fn extract_one(
+    table: ElementRef<'_>,
+    index: usize,
+    budget: &mut CellBudget,
+) -> Option<ExtractedTable> {
     let caption = caption_text(table);
     let label = caption.as_deref().and_then(table_label);
-    let (rows, footnotes) = collect_rows(table);
+    let (rows, footnotes, truncated) = collect_rows(table, budget);
     if rows.iter().all(Vec::is_empty) {
         return None;
     }
@@ -141,7 +162,35 @@ fn extract_one(table: ElementRef<'_>, index: usize) -> Option<ExtractedTable> {
         caption,
         rows,
         footnotes,
+        truncated,
     })
+}
+
+/// Tracks how many occupancy-grid cells the current run is allowed to
+/// allocate before the extractor stops placing further cells and marks the
+/// table truncated. Shared across every table in one `extract_tables` run.
+pub(crate) struct CellBudget {
+    remaining: usize,
+}
+
+impl CellBudget {
+    fn new(cap: usize) -> Self {
+        Self { remaining: cap }
+    }
+    /// Try to charge `n` cells. Returns true if the whole amount fits,
+    /// false if the budget would be exceeded (nothing is charged in that
+    /// case; the caller should set `truncated=true` and bail).
+    fn charge(&mut self, n: usize) -> bool {
+        if self.remaining >= n {
+            self.remaining -= n;
+            true
+        } else {
+            false
+        }
+    }
+    fn exhausted(&self) -> bool {
+        self.remaining == 0
+    }
 }
 
 /// Pull `<caption>` text, falling back to `aria-label`, then to a sibling
@@ -241,9 +290,13 @@ fn normalise_locator(s: &str) -> String {
 /// HTML §4.9.12). This matches the spec case
 /// `<tr><td>a<td rowspan=2>R</tr><tr><td>b</tr>`: row 2 is `[b, R]`, not
 /// `[R, b]` or `[b, _, R]`.
-fn collect_rows(table: ElementRef<'_>) -> (Vec<Vec<ExtractedCell>>, Vec<String>) {
+fn collect_rows(
+    table: ElementRef<'_>,
+    budget: &mut CellBudget,
+) -> (Vec<Vec<ExtractedCell>>, Vec<String>, bool) {
     let mut grid = OccupancyGrid::new();
     let mut footnotes: Vec<String> = Vec::new();
+    let mut truncated = false;
 
     // Rows from thead first, then tbody, then the rest; tfoot is footnotes.
     // A `<table>` with no section wrappers is handled by selecting every
@@ -287,11 +340,27 @@ fn collect_rows(table: ElementRef<'_>) -> (Vec<Vec<ExtractedCell>>, Vec<String>)
         grid.open_row();
         for cell_elem in direct_cells(tr) {
             let cell = read_cell(cell_elem);
+            // Charge the budget for the cells this placement would allocate.
+            // The occupancy grid may also clamp `rowspan` to the rows that
+            // actually exist — this is a pessimistic pre-charge against the
+            // declared span, which is the safer direction (never allocate
+            // then overflow). An over-sized span exhausts the budget and
+            // the table reports truncated.
+            let r = cell.rowspan.max(1) as usize;
+            let c = cell.colspan.max(1) as usize;
+            let want = r.saturating_mul(c);
+            if !budget.charge(want) {
+                truncated = true;
+                break;
+            }
             grid.place(cell);
+        }
+        if truncated {
+            break;
         }
     }
 
-    (grid.finish(), footnotes)
+    (grid.finish(), footnotes, truncated)
 }
 
 /// Direct `<tr>` children of a section element (does not descend into nested
@@ -328,6 +397,10 @@ struct OccupancyGrid {
     /// pre-allocated the row at `current + 1` already, so `open_row`
     /// never pushes a *new* row if one is waiting at `current + 1`.
     current: Option<usize>,
+    /// The highest row index `open_row` has reached. `finish()` trims any
+    /// extra rows that were allocated by a `rowspan` past the last `<tr>`
+    /// — that prevents phantom rows below a `rowspan=50` on the last row.
+    max_opened: Option<usize>,
 }
 
 impl OccupancyGrid {
@@ -335,6 +408,7 @@ impl OccupancyGrid {
         Self {
             rows: Vec::new(),
             current: None,
+            max_opened: None,
         }
     }
 
@@ -344,6 +418,7 @@ impl OccupancyGrid {
             self.rows.push(Vec::new());
         }
         self.current = Some(next);
+        self.max_opened = Some(self.max_opened.map_or(next, |m| m.max(next)));
     }
 
     fn place(&mut self, cell: ExtractedCell) {
@@ -399,8 +474,16 @@ impl OccupancyGrid {
     }
 
     fn finish(self) -> Vec<Vec<ExtractedCell>> {
+        // Clamp to the rows that were actually opened — a rowspan past
+        // the last `<tr>` leaves the grid with pre-allocated placeholder
+        // rows past that boundary, and dropping them here gives the spec
+        // answer (no phantom rows beyond the end of the table section).
+        let max = self.max_opened;
         self.rows
             .into_iter()
+            .enumerate()
+            .take_while(|(ix, _)| max.is_none_or(|m| *ix <= m))
+            .map(|(_, r)| r)
             .filter_map(|row| {
                 // Turn Option<ExtractedCell> into ExtractedCell, filling
                 // phantom cells with a placeholder so a sparse row stays
@@ -472,21 +555,49 @@ enum RowSection {
     Foot,
 }
 
+/// HTML spec caps on `rowspan` / `colspan`.
+///
+/// Per https://html.spec.whatwg.org/multipage/tables.html#attr-tdth-colspan
+/// the valid range for colspan is 1..=1000 and for rowspan is 0..=65534.
+/// A page that declares `rowspan=4000000000 colspan=4000000000` would
+/// otherwise force the occupancy grid to allocate 1.6 × 10^19 cells —
+/// out of reach of any machine. We clamp to the spec caps and then
+/// additionally clamp rowspan to the remaining rows of the table section
+/// inside the grid so a declared rowspan past the last row never allocates
+/// phantom rows.
+///
+/// The total cell count (across all tables in one call to
+/// [`extract_tables`]) is capped at [`MAX_TOTAL_CELLS`]; an individual
+/// placement that would push past the cap is refused and the table is
+/// truncated at that cell. [`ExtractedTable::truncated`] records this on
+/// the table for the UI.
+const MAX_COLSPAN: u32 = 1000;
+const MAX_ROWSPAN: u32 = 65_534;
+/// A hard ceiling on the occupancy grid's cell count per extractor run,
+/// across every table. Chosen a decimal order of magnitude above the
+/// largest real paper-table we see (a few 10^3 cells) so a genuine data
+/// table always fits.
+const MAX_TOTAL_CELLS: usize = 1_000_000;
+
 fn read_cell(cell: ElementRef<'_>) -> ExtractedCell {
     let name = cell.value().name();
     let th = name == "th";
     let rowspan = cell
         .value()
         .attr("rowspan")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(1);
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(1u32, |n| {
+            let clamped = n.min(u64::from(MAX_ROWSPAN));
+            u32::try_from(clamped).unwrap_or(MAX_ROWSPAN).max(1)
+        });
     let colspan = cell
         .value()
         .attr("colspan")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(1);
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(1u32, |n| {
+            let clamped = n.min(u64::from(MAX_COLSPAN));
+            u32::try_from(clamped).unwrap_or(MAX_COLSPAN).max(1)
+        });
     ExtractedCell {
         // Don't recurse into nested `<table>` elements: a cell that
         // contains a sub-table keeps its surrounding text, but the inner
@@ -764,6 +875,63 @@ mod tests {
         assert_eq!(outer.rows[0].len(), 2, "outer should be two columns");
         assert!(outer.rows[0][0].text.starts_with("outer A"));
         assert_eq!(outer.rows[0][1].text, "outer B");
+    }
+
+    #[test]
+    fn massive_rowspan_colspan_is_clamped_and_returns_quickly() {
+        use std::time::Instant;
+        // Blocker 6: the pre-fix extractor allocated the declared grid,
+        // which on `rowspan=4000000000 colspan=4000000000` would try to
+        // allocate 1.6e19 cells and OOM. The clamps + CellBudget must
+        // bound memory and return in under a second.
+        let html = r#"<table>
+            <tr><td rowspan="4000000000" colspan="4000000000">R</td></tr>
+        </table>"#;
+        let start = Instant::now();
+        let out = extract_tables(html);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "rowspan/colspan DoS: extractor took {:?}",
+            start.elapsed()
+        );
+        // The table is truncated — we don't require it to be present,
+        // but if it IS present it must carry `truncated = true`.
+        if let Some(t) = out.first() {
+            assert!(t.truncated, "expected the truncated flag to be set");
+        }
+    }
+
+    #[test]
+    fn rowspan_past_the_last_row_does_not_leave_phantom_rows() {
+        // Blocker 6: a `rowspan=50` on the LAST row of the table used to
+        // push the grid out to 50 rows of placeholders. Fix: ending the
+        // table drops rows that are entirely placeholders, so the output
+        // has only the real one.
+        let html = "<table><tr><td>a</td></tr><tr><td rowspan=\"50\">R</td></tr></table>";
+        let out = extract_tables(html);
+        let t = &out[0];
+        // Two real rows (the "a" row and the "R" row). The 48 phantom
+        // rows get dropped by OccupancyGrid::finish because every cell
+        // there is a placeholder.
+        assert!(
+            t.rows.len() <= 2,
+            "phantom rows: got {} rows: {:?}",
+            t.rows.len(),
+            t.rows
+        );
+    }
+
+    #[test]
+    fn ten_thousand_tiny_tables_fit_inside_the_budget() {
+        // A page of 10k 1-cell tables sums to 10k cells — comfortably
+        // inside MAX_TOTAL_CELLS. The budget must not truncate.
+        let mut html = String::new();
+        for _ in 0..10_000 {
+            html.push_str("<table><tr><td>x</td></tr></table>");
+        }
+        let out = extract_tables(&html);
+        assert_eq!(out.len(), 10_000);
+        assert!(!out.iter().any(|t| t.truncated));
     }
 
     #[test]

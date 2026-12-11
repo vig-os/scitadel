@@ -5,10 +5,30 @@
 <meta name="citation_title" content="Fixture Article">
 <meta name="citation_author" content="Author, A">
 </head><body>
+<article class="article-body">
 <h1>Fixture Article</h1>
+<section class="fulltext">
 <p>A fixture page the browser-session acceptance test navigates to. Every
 escape route the #255 spike measured is attempted from here; the allowlist
 must block every one, so the "evil" server never records a hit.</p>
+<p>The body is padded out to a plausible full-text length so the HTML
+fulltext fallback's structural + length heuristic can fire when the PDF
+path is not taken. Lorem ipsum dolor sit amet, consectetur adipiscing elit.
+Pellentesque condimentum, mauris in posuere scelerisque, enim justo
+interdum lorem, at mattis urna metus a tortor. Vestibulum ac dolor at
+velit cursus imperdiet. Integer dignissim, sem at pretium rutrum, nisi
+leo convallis velit, quis luctus arcu metus a leo. Donec non nisl nec
+nulla porta malesuada. Fusce ac turpis quis velit sagittis tincidunt
+nec vitae tortor. Praesent et magna in nulla sodales porttitor. Nullam
+euismod, eros in cursus vulputate, mauris lectus faucibus magna, quis
+pulvinar leo nulla et sapien. Curabitur a magna at lacus consequat
+cursus. Suspendisse potenti.</p>
+<p>Sed ac magna a sapien convallis fringilla. Donec at arcu vitae nisi
+pulvinar vehicula. In hac habitasse platea dictumst. Vivamus sit amet
+sapien a enim scelerisque fermentum. Nullam laoreet magna nec leo
+fermentum, in dictum nisi porttitor. Phasellus tristique tempus eros,
+sed convallis arcu posuere et.</p>
+</section>
 
 <table id="t1">
   <caption>Table 1. Results</caption>
@@ -26,6 +46,16 @@ must block every one, so the "evil" server never records a hit.</p>
 <a href="/suppl.pdf">Supplementary Information</a>
 
 <iframe id="evil-iframe" src="http://evil.example/iframe-src"></iframe>
+
+<script>
+// (A hostname WebSocket to the evil origin would need the layer-1
+// --host-resolver-rules EXCLUDE wall to block it; Fetch.enable does
+// NOT intercept WS at the CDP level. The acceptance test MAPs
+// evil.example to a loopback IP so Chrome HTTP escapes can be denied
+// by the layer-2 Fetch handler — on that configuration a WS attempt
+// is expected to connect. The dedicated `www.<host>` real-EXCLUDE
+// coverage test is separate and does not use this fixture.)
+</script>
 
 <script>
 // Every escape route that the #255 spike measured. Each uses the evil

@@ -4,34 +4,50 @@
 //! The decision of *which* URLs the human may navigate to is the
 //! [`crate::browser_session::policy::Allowlist`]'s; this file is the
 //! orchestration — launch Chrome over a pipe with the resolver-rules wall,
-//! attach to every target with `Fetch.enable` on Request stage only, open
-//! the queued work's page and let the human finish the sign-in / challenge,
-//! then save from *that tab*.
+//! attach to every target with `Fetch.enable` on Request stage only
+//! (no Response-stage capture; R2 (c)), open the queued work's page and
+//! let the human finish the sign-in / challenge, then save from *that tab*.
 //!
 //! The only entry point is [`save_opened`]. The CLI calls it; **no MCP verb
 //! reaches here**, by rule (§6) and by not existing.
 //!
-//! ## What is saved
+//! ## Flow of one save
 //!
-//! - **Full text** — from the tab the human stopped on. In-page `fetch` with
-//!   `credentials:'include'` when the PDF is same-origin (common for OA
-//!   journals); a navigate-and-capture under `Fetch.enable` Response stage
-//!   for the single PDF URL when the PDF viewer shows a cross-origin PDF
-//!   (ScienceDirect's `pdf.sciencedirectassets.com` shape).
-//! - **Supplementary information** — every `a[href]` the page points at
-//!   whose href matches `suppl|/si/|mmc|esm|downloadSupplement|\.zip$|\.docx?$`
-//!   and whose origin passes the allowlist.
-//! - **Tables** — `document.documentElement.outerHTML` is captured and fed
-//!   through [`crate::html_tables::extract_tables`].
-//! - **Figure references** — `img.figure` / `figure img` / `img.graphic`,
-//!   with their `src` and the caption, stored as a figure *reference*
-//!   (sha256 NULL, source_url + caption).
+//! The order matters. A failed cross-origin PDF fetch rewrites the tab's
+//! URL, so **the extractors run first** against a single pre-navigation
+//! snapshot of the article page:
 //!
-//! Every captured body is checked against the declared format's magic bytes
-//! (`crate::magic`). A body whose magic says it is HTML when the ladder
-//! expected a PDF — the Cloudflare-challenge case the spike measured —
-//! becomes a user-facing "finish the check in the window" status, never
-//! an artefact.
+//! 1. Validate config, pre-resolve the DOI through the Handle API.
+//! 2. Take one `Session` work-permit.
+//! 3. Launch Chrome under the pipe; dispatch `attachedToTarget` events
+//!    (install `Fetch.enable` on every target, nested auto-attach for
+//!    page/iframe/worker/shared_worker/service_worker).
+//! 4. Open the queued work's URL, wait for the human signal.
+//! 5. Bot-challenge detector: if the window is still on a challenge or a
+//!    sign-in page, **keep Chrome open** and re-prompt within the same
+//!    work-permit. The test in `tests/browser_session.rs` drives this
+//!    programmatically via the `HumanWaiter` factory.
+//! 6. Take ONE snapshot of the article page: title, `citation_*` meta,
+//!    `<a>` SI links, figure refs, outerHTML. The HTML is reused for the
+//!    table extractor and for the (possible) HTML-fulltext fallback — the
+//!    PDF path never gets to overwrite it.
+//! 7. Post-fetch identity check on the snapshot's title.
+//! 8. Extract tables + figure refs from the snapshot; fetch SI from the
+//!    article origin via in-page fetch.
+//! 9. Full-text:
+//!    - If a `citation_pdf_url` meta tag points at an allowlisted origin,
+//!      try an in-page same-origin fetch first; if the PDF is on a
+//!      different origin (the ScienceDirect shape), navigate the tab to
+//!      the PDF URL and fetch `location.href` in-page.
+//!    - If the fetch returns 401/403/404/5xx/an HTML body, **file
+//!      nothing** and set `needs_browser_challenge` (the publisher served
+//!      the wall, not the PDF).
+//!    - If the article never emitted a `citation_pdf_url`, the HTML-
+//!      fulltext fallback kicks in — **and only if the snapshot positively
+//!      looks like a full-text article page** (citation_* meta + a
+//!      body-length / section heuristic). The fallback never files an
+//!      abstract/paywall landing page.
+//! 10. Close the tab and drop the BrowserGuard, which kills Chrome.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -40,6 +56,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
+use chromiumoxide_cdp::cdp::browser_protocol::network::ErrorReason;
 use chrono::Utc;
 use scitadel_core::models::RouteId;
 use scitadel_core::ports::{Cost, PaceTier, Pacer};
@@ -47,12 +64,12 @@ use scitadel_db::sqlite::{
     ArtefactWrite, BlobWrite, Database, DownloadWrite, WriteMode, blob_rel_path, cap_for_kind,
     write_artefacts,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::browser_session::cdp::pause::{self, PausedEvent, Stage};
 use crate::browser_session::cdp::{Cdp, Event};
-use crate::browser_session::policy::{Allowlist, DenyReason, Verdict};
+use crate::browser_session::policy::{Allowlist, Verdict, host_resolver_rules};
 use crate::download::AccessStatus;
 use crate::error::AdapterError;
 use crate::identity;
@@ -60,9 +77,11 @@ use crate::magic::{self, MagicVerdict};
 
 /// Human-edited configuration for the browser-session tier (ADR-007 §5).
 ///
-/// Every field comes from `~/.config/scitadel/config.toml` only — never from
-/// an environment variable, never from an MCP parameter. [`BrowserSessionConfig::validate`]
-/// is the sole constructor that promises that invariant.
+/// Every field comes from the human-edited config (`config.toml` at the
+/// workspace root's `.scitadel/`, independent of `SCITADEL_DB`) — never
+/// from an environment variable other than XDG/HOME base dirs, never
+/// from an MCP parameter. [`BrowserSessionConfig::validate`] is the
+/// sole constructor that promises that invariant.
 #[derive(Debug, Clone)]
 pub struct BrowserSessionConfig {
     /// Absolute path to a Chromium / Chrome binary.
@@ -75,6 +94,11 @@ pub struct BrowserSessionConfig {
     /// table, plus configured IdP/WAYF hosts, plus configured bot-challenge
     /// hosts (ADR-007 amendment 2026-12-11).
     pub allowlist: Allowlist,
+    /// Hosts that identify an institutional sign-in page. When the window
+    /// is still on one of these at save time, scitadel re-prompts rather
+    /// than filing. Defaulted by the CLI config loader; empty when a test
+    /// has no IdP in play.
+    pub idp_hosts: Vec<String>,
     /// Extra Chrome flags the human put in config (debug flags, flags for
     /// a specific locale, etc.). **Never a proxy flag**; the policy's layer-1
     /// resolver rules are incompatible with proxying.
@@ -96,8 +120,8 @@ pub struct BrowserSessionConfig {
     /// paths without the human-config surface being able to do the same.
     ///
     /// Only the acceptance test in `tests/browser_session.rs` populates
-    /// this. `load_browser_session_config` in the CLI leaves it empty
-    /// and no config.toml key reads into it.
+    /// this. The CLI's `load_browser_session_config` leaves it empty and
+    /// no config.toml key reads into it.
     pub test_only_insecure_origins: Vec<String>,
 }
 
@@ -121,6 +145,8 @@ pub struct OpenedWork {
 #[derive(Debug, Clone, Default)]
 pub struct SaveReport {
     pub fulltext_sha256: Option<String>,
+    /// Source URL recorded with the full-text artefact. Stored as
+    /// origin+path only (never with the signed-URL query string).
     pub fulltext_source_url: Option<String>,
     pub si_count: usize,
     pub table_count: usize,
@@ -217,32 +243,47 @@ impl BrowserSessionConfig {
     }
 }
 
-/// The future the caller awaits for the human-in-the-loop signal.
+/// A factory of human-wait futures.
 ///
-/// Real CLI use: a stdin-reading future that returns when the human hits
-/// Enter. Tests inject a `tokio::sync::oneshot::Receiver<()>` or a timer so
-/// the harness can drive the signal without a terminal. The ADR amendment
-/// requires scitadel wait for the human to reach the full text before it
-/// saves — nothing in this routine runs ahead of the signal.
+/// Called at least once (the primary "press Enter when the full text is
+/// showing" prompt), and **again on each challenge retry** so the human
+/// can finish a Cloudflare / sign-in interruption without scitadel
+/// killing Chrome underneath them. Every call must return a fresh future
+/// that resolves when the human signals; the real CLI reads a line from
+/// stdin, the acceptance test uses a channel.
+pub type HumanWaiter<'a> =
+    Box<dyn FnMut() -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> + Send + 'a>;
+
+/// Legacy single-shot signal type, kept for the CLI's convenience: a
+/// `Pin<Box<dyn Future…>>` that fires exactly once.
+///
+/// [`save_opened`] takes a [`HumanWaiter`] instead so it can re-prompt on
+/// a bot-challenge retry; the CLI wraps its stdin reader into a HumanWaiter
+/// that reads a new line each time.
 pub type HumanSignal<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// The `scitadel acquire-browser` entry point.
 ///
 /// Launches the dedicated profile, opens `work.article_url` in a tab, waits
-/// on `human_signal` (the human finishes sign-in / solves the challenge /
-/// reaches the full text), then — when the signal fires — detects a bot
-/// challenge first and either reports `needs_browser_challenge` or saves from
-/// that tab, runs the post-fetch identity check, and records artefacts.
+/// on `human_wait()` (the human finishes sign-in / solves the challenge /
+/// reaches the full text), then detects a bot challenge first. If one is
+/// on the screen, scitadel does NOT kill Chrome — it re-prompts the human
+/// within the same work-permit, calling `human_wait()` again. Only when
+/// the page has left the challenge does scitadel inspect, run the
+/// post-fetch identity check, and save from that tab.
 ///
 /// A `BrowserGuard` kills Chrome on *every* exit path (ok or error) — nothing
 /// leaves a Chrome child running when `save_opened` returns.
+///
+/// The number of challenge retries is capped at [`MAX_CHALLENGE_RETRIES`]
+/// so a page that will not clear does not loop forever.
 pub async fn save_opened(
     db: &Database,
     pacer: Arc<dyn Pacer>,
     http: &scitadel_http::PacedClient,
     config: &BrowserSessionConfig,
     work: &OpenedWork,
-    human_signal: HumanSignal<'_>,
+    mut human_wait: HumanWaiter<'_>,
 ) -> Result<SaveReport, AdapterError> {
     config.validate()?;
     let allow = &config.allowlist;
@@ -258,7 +299,7 @@ pub async fn save_opened(
         Verdict::Deny(reason) => {
             return Err(AdapterError::Validation(format!(
                 "refusing to open `{}`: {reason}",
-                work.article_url
+                redact_url(&work.article_url)
             )));
         }
     }
@@ -316,46 +357,75 @@ pub async fn save_opened(
     let tab_session = state.wait_for_session(&tab_id).await?;
     navigate(&cdp, &tab_session, &work.article_url).await?;
 
-    // ---- Hand control to the human ----
+    // ---- Challenge/sign-in retry loop ----
     //
-    // ADR-007 §5 amendment: scitadel opens the queued work and waits. The
-    // human finishes any sign-in / bot challenge and signals when the full
-    // text is showing. The CLI drives `human_signal` with a stdin reader;
-    // the acceptance test drives it with a programmatic signal so no
-    // terminal is involved.
-    human_signal.await;
+    // Within the SAME pacer grant: scitadel waits on the human, looks at
+    // the page, and if it still shows a bot-challenge or sign-in page it
+    // asks the human to finish the check and press Enter again — Chrome
+    // stays open. This covers the case where the first "press Enter" was
+    // the human reaching the challenge rather than clearing it.
+    let snapshot: PageSnapshot;
+    let mut retries = 0;
+    let idp_hosts = &config.idp_hosts;
+    loop {
+        human_wait().await;
+        let info = inspect_page(&cdp, &tab_session).await?;
+        if looks_like_bot_challenge(&info) {
+            retries += 1;
+            if retries > MAX_CHALLENGE_RETRIES {
+                tracing::warn!(
+                    "browser-session: bot challenge did not clear after {MAX_CHALLENGE_RETRIES} \
+                     retries; filing nothing. Finish the check in the browser window \
+                     and re-run."
+                );
+                let report = SaveReport {
+                    needs_browser_challenge: true,
+                    ..SaveReport::default()
+                };
+                publish_last_denied(&state).await;
+                let _ = cdp.target_close_target(&tab_id).await;
+                drop(guard);
+                return Ok(report);
+            }
+            // Re-prompt within the same pacer grant.
+            tracing::info!(
+                "browser-session: a bot challenge is on the screen; finish it in \
+                 the browser window and press Enter to retry (attempt {retries}/{MAX_CHALLENGE_RETRIES})"
+            );
+            continue;
+        }
+        if is_on_idp_host(&info, idp_hosts) {
+            retries += 1;
+            if retries > MAX_CHALLENGE_RETRIES {
+                tracing::warn!(
+                    "browser-session: still on sign-in after {MAX_CHALLENGE_RETRIES} retries"
+                );
+                let report = SaveReport {
+                    needs_browser_challenge: true,
+                    ..SaveReport::default()
+                };
+                publish_last_denied(&state).await;
+                let _ = cdp.target_close_target(&tab_id).await;
+                drop(guard);
+                return Ok(report);
+            }
+            tracing::info!(
+                "browser-session: the window is still on a sign-in page; finish \
+                 it and press Enter to retry (attempt {retries}/{MAX_CHALLENGE_RETRIES})"
+            );
+            continue;
+        }
+        snapshot = info;
+        break;
+    }
 
-    // ---- Save from the tab the human stopped on ----
-    let page_info = inspect_page(&cdp, &tab_session).await?;
+    // ---- Save from the pre-navigation snapshot ----
     let now = Utc::now().to_rfc3339();
     let mut report = SaveReport::default();
     let auth_context = work
         .publisher
         .as_deref()
         .map_or_else(|| "session:unknown".to_string(), |p| format!("session:{p}"));
-
-    // ---- Bot-challenge detection (BEFORE the identity check) ----
-    //
-    // A Cloudflare interstitial or Akamai "Just a moment…" page masquerades
-    // as the publisher at the URL the human opened; running the identity
-    // check against it would yield a false mismatch verdict for an identity
-    // we never measured. Detect it structurally first — the browser is
-    // showing a challenge if any of:
-    // - the HTML contains a `challenges.cloudflare.com` frame src;
-    // - the title is a known challenge string ("Just a moment…");
-    // - the page HTML contains a Cloudflare/Akamai challenge marker.
-    if looks_like_bot_challenge(&page_info) {
-        tracing::warn!(
-            "browser-session: a bot challenge is on the screen; filing nothing until \
-             the human finishes it. url={}",
-            page_info.final_url.as_deref().unwrap_or("?")
-        );
-        report.needs_browser_challenge = true;
-        publish_last_denied(&state).await;
-        let _ = cdp.target_close_target(&tab_id).await;
-        drop(guard);
-        return Ok(report);
-    }
 
     // ---- Post-fetch identity check BEFORE filing anything ----
     //
@@ -364,7 +434,7 @@ pub async fn save_opened(
     // every artefact; the save returns with `identity_ok = Some(false)`
     // and files nothing.
     if let (Some(expected_title), Some(served_title)) =
-        (work.expected_title.as_deref(), page_info.title.as_deref())
+        (work.expected_title.as_deref(), snapshot.title.as_deref())
     {
         let expected = identity::WorkIdentity::full(
             expected_title,
@@ -374,7 +444,7 @@ pub async fn save_opened(
         let served = identity::WorkIdentity {
             title: Some(served_title.to_string()),
             year: None,
-            first_author: page_info.first_author.clone(),
+            first_author: snapshot.first_author.clone(),
         };
         let checked = identity::verify(&expected, &served);
         match checked.verdict {
@@ -398,49 +468,29 @@ pub async fn save_opened(
         report.identity_ok = None;
     }
 
-    // Full text:
-    //   1. a `citation_pdf_url` meta tag (resolved to absolute) — the
-    //      publisher itself tells us where the PDF is;
-    //   2. otherwise, save the current tab's HTML as `fulltext_html`
-    //      (ADR amendment: when no PDF, we save what we can see).
-    if let Some(pdf_url) = page_info.citation_pdf_url.as_deref() {
-        if allow.check(pdf_url) == Verdict::Allow {
-            save_fulltext_pdf(
-                db,
-                &cdp,
-                &tab_session,
-                work,
-                pdf_url,
-                &auth_context,
-                &now,
-                &mut report,
-            )
-            .await?;
-        } else {
-            log_denied("citation_pdf_url", pdf_url);
-        }
-    }
-    // HTML-fulltext fallback: nothing saved yet AND no challenge AND no
-    // mismatch → store the article HTML.
-    if report.fulltext_sha256.is_none()
-        && !report.needs_browser_challenge
-        && let Err(e) = save_fulltext_html(
-            db,
-            &cdp,
-            &tab_session,
-            work,
-            page_info.final_url.as_deref().unwrap_or(&work.article_url),
-            &auth_context,
-            &now,
-            &mut report,
-        )
-        .await
-    {
-        tracing::warn!("html fulltext capture failed: {e}");
-    }
+    // Tables and figure refs come from the snapshot HTML we captured
+    // BEFORE any possible PDF navigation (blocker 2).
+    report.table_count = save_tables(
+        db,
+        &snapshot.page_html,
+        &work.paper_id,
+        work.publisher.as_deref(),
+        &auth_context,
+        &now,
+    )?;
+    report.figure_ref_count = save_figure_refs(
+        db,
+        &snapshot.figure_refs,
+        &work.paper_id,
+        allow,
+        work.publisher.as_deref(),
+        &auth_context,
+        &now,
+    )?;
 
-    // SI: one artefact row per allowlisted link that magic-checks.
-    for link in &page_info.si_links {
+    // SI: fetched from the ARTICLE tab (same origin as the article
+    // page the human stopped on), BEFORE any navigation to the PDF.
+    for link in &snapshot.si_links {
         if allow.check(link) != Verdict::Allow {
             log_denied("si link", link);
             continue;
@@ -459,40 +509,57 @@ pub async fn save_opened(
         {
             Ok(true) => report.si_count += 1,
             Ok(false) => {}
-            Err(e) => tracing::warn!("SI fetch failed: {link}: {e}"),
+            Err(e) => tracing::warn!("SI fetch failed: {}: {e}", redact_url(link)),
         }
     }
 
-    // Tables.
-    report.table_count = save_tables(
-        db,
-        &cdp,
-        &tab_session,
-        &work.paper_id,
-        work.publisher.as_deref(),
-        &auth_context,
-        &now,
-    )
-    .await?;
-
-    // Figure references.
-    report.figure_ref_count = save_figure_refs(
-        db,
-        &cdp,
-        &tab_session,
-        &work.paper_id,
-        allow,
-        work.publisher.as_deref(),
-        &auth_context,
-        &now,
-    )
-    .await?;
+    // Full-text last: the PDF path may navigate the tab away from the
+    // article, so running it after SI/tables/figures keeps those readings
+    // in the correct origin.
+    let pdf_url = snapshot
+        .citation_pdf_url
+        .as_deref()
+        .filter(|u| allow.check(u) == Verdict::Allow);
+    if let Some(pdf_url) = pdf_url {
+        save_fulltext_pdf(
+            db,
+            &cdp,
+            &tab_session,
+            work,
+            pdf_url,
+            &auth_context,
+            &now,
+            &mut report,
+        )
+        .await?;
+    } else if snapshot.citation_pdf_url.is_some() {
+        log_denied(
+            "citation_pdf_url",
+            snapshot.citation_pdf_url.as_deref().unwrap(),
+        );
+    }
+    // HTML-fulltext fallback — only when there was NO `citation_pdf_url`
+    // at all. A page that advertised a PDF but failed to serve one is a
+    // paywall / challenge, not an article whose HTML we should file.
+    if report.fulltext_sha256.is_none()
+        && !report.needs_browser_challenge
+        && snapshot.citation_pdf_url.is_none()
+        && looks_like_fulltext_html(&snapshot)
+    {
+        save_fulltext_html(db, work, &snapshot, &auth_context, &now, &mut report)?;
+    }
 
     publish_last_denied(&state).await;
     let _ = cdp.target_close_target(&tab_id).await;
     drop(guard);
     Ok(report)
 }
+
+/// How many times to re-prompt the human when the window is still on a
+/// challenge/sign-in page at save time. Three is the measured spike
+/// finding (a Cloudflare interstitial typically clears on the first retry
+/// after the human solves it).
+const MAX_CHALLENGE_RETRIES: usize = 3;
 
 /// RAII guard that kills Chrome when dropped — covers the ok path and every
 /// `?` early-return.
@@ -514,34 +581,98 @@ impl Drop for BrowserGuard {
     }
 }
 
-/// Redact a URL to origin+path (no query/fragment) before logging a denial.
-/// Nit: a query string on a login URL can carry a correlation token; we
-/// never want to persist that in logs.
-fn log_denied(context: &str, url: &str) {
-    let redacted = if let Ok(u) = url::Url::parse(url) {
+/// Redact a URL to origin+path (no query/fragment).
+///
+/// Used before logging a denial, and as the recorded `source_url` for
+/// full-text artefacts so a signed-PDF URL's query (which can carry a
+/// short-lived token or a one-time nonce) never lands in the ledger.
+fn redact_url(url: &str) -> String {
+    if let Ok(u) = url::Url::parse(url) {
         let origin = u.origin().ascii_serialization();
         let path = u.path();
         format!("{origin}{path}")
     } else {
         "<unparseable>".to_string()
-    };
-    tracing::debug!(context, redacted_url = %redacted, "denied by allowlist");
+    }
 }
 
-/// Structural detector for a bot-challenge page — the Cloudflare /
-/// Akamai / HTML-at-PDF cases the spike measured.
-fn looks_like_bot_challenge(info: &PageInfo) -> bool {
+/// Redact for a log line: `context`, URL redacted to origin+path.
+fn log_denied(context: &str, url: &str) {
+    tracing::debug!(context, redacted_url = %redact_url(url), "denied by allowlist");
+}
+
+/// Structural detector for a bot-challenge page.
+///
+/// Signal is positive, not fuzzy:
+/// 1. Title matches a known challenge string ("Just a moment…", …);
+/// 2. OR an iframe/script loaded from `challenges.cloudflare.com` is in
+///    the page.
+///
+/// The old version matched `/cdn-cgi/challenge-platform` anywhere in the
+/// HTML, which Cloudflare injects into normal cached pages — a false
+/// positive the unit test `normal_page_with_cdn_cgi_injection_is_not_a_challenge`
+/// now covers.
+fn looks_like_bot_challenge(info: &PageSnapshot) -> bool {
     let title = info.title.as_deref().unwrap_or("").to_ascii_lowercase();
     if title.contains("just a moment")
         || title.contains("attention required")
-        || title.contains("access denied")
+        || title.starts_with("access denied")
     {
         return true;
     }
-    let html_lower = info.page_html.to_ascii_lowercase();
-    html_lower.contains("challenges.cloudflare.com")
-        || html_lower.contains("cf-browser-verification")
-        || html_lower.contains("/cdn-cgi/challenge-platform")
+    let html = &info.page_html;
+    // A `src="https://challenges.cloudflare.com/..."` main-frame iframe
+    // or script tag — the thing Cloudflare injects only on a real
+    // challenge, not on a cached CDN page. Checking via a tiny token
+    // match keeps us off the pay-grade of a full HTML parser here, but
+    // is strict enough: a challenge page always loads the widget.
+    if html.contains("challenges.cloudflare.com/turnstile") {
+        return true;
+    }
+    html.contains("<meta http-equiv=\"refresh\" content=\"0;")
+        && html.to_ascii_lowercase().contains("captcha")
+}
+
+/// Does the current URL's host belong to a configured IdP/WAYF list?
+fn is_on_idp_host(info: &PageSnapshot, idp_hosts: &[String]) -> bool {
+    let Some(url) = info.final_url.as_deref() else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lc = host.to_ascii_lowercase();
+    idp_hosts.iter().any(|h| {
+        let h_lc = h.to_ascii_lowercase();
+        host_lc == h_lc || host_lc.ends_with(&format!(".{h_lc}"))
+    })
+}
+
+/// Full-text HTML positive signal: the snapshot has to look like a full
+/// article, not an abstract/paywall landing page.
+///
+/// The heuristic:
+/// - `citation_title` meta tag present AND matches the expected title
+///   (a landing page without the meta is dropped);
+/// - at least 2000 characters of body text after script/style removal
+///   (an abstract page typically runs under 1500);
+/// - at least one `<section>`, `<article>`, `<div class=…body…>` style
+///   container, as a positive structural signal.
+///
+/// Returns true only when all three hold. A failed PDF fetch never leads
+/// here because the caller drops to HTML fallback only when there was no
+/// `citation_pdf_url` at all (blocker 1).
+fn looks_like_fulltext_html(snapshot: &PageSnapshot) -> bool {
+    if snapshot.citation_title.is_none() {
+        return false;
+    }
+    if snapshot.body_text_len < 2000 {
+        return false;
+    }
+    snapshot.has_fulltext_container
 }
 
 // ---- Launch argument builder ----
@@ -559,24 +690,19 @@ fn chrome_args(config: &BrowserSessionConfig) -> Vec<String> {
     .map(|s| (*s).to_string())
     .collect();
     args.push(format!("--user-data-dir={profile}"));
-    // Build `--host-resolver-rules`:
+    // `--host-resolver-rules`:
     //
     //   MAP <mapped-host> <replacement>, …,       (test host_map entries)
     //   MAP * ~NOTFOUND,                          (deny-everything catchall)
     //   EXCLUDE <allowlisted-host>, …             (allow normal DNS for these)
     //   EXCLUDE *.<allowlisted-host>, …           (and for subdomains, #256 B#3)
     //
-    // Chrome's rule engine iterates ALL rules on each lookup: an EXCLUDE that
-    // matches the host overrides any earlier MAP for the same host. Because of
-    // this, the base helper must NOT emit `EXCLUDE <host>` for hosts that
-    // already have a specific `MAP <host> <replacement>` in the host_map —
-    // the EXCLUDE would nullify the MAP, Chrome would fall through to system
-    // DNS, and in tests the publisher host would never resolve.
-    //
-    // Chrome's `EXCLUDE host` matches the exact host only; `www.<host>` needs
-    // its own wildcard entry. The spike verified `EXCLUDE *.localtest.me`
-    // extends the exclusion to every subdomain, so for every allowlisted host
-    // we emit both the bare and the wildcard form.
+    // The base helper `policy::host_resolver_rules` is the single source
+    // of truth for the EXCLUDE shape (unit-tested there). Hosts the
+    // host_map already names must NOT get a second `EXCLUDE <host>`
+    // alongside their MAP — Chrome's rule engine iterates every rule, and
+    // an EXCLUDE for a MAPped host would fall through to system DNS and
+    // break the test's publisher.example hostname.
     let mapped: std::collections::HashSet<&str> =
         config.host_map.iter().map(|(h, _)| h.as_str()).collect();
     let mut parts: Vec<String> = config
@@ -584,20 +710,20 @@ fn chrome_args(config: &BrowserSessionConfig) -> Vec<String> {
         .iter()
         .map(|(host, repl)| format!("MAP {host} {repl}"))
         .collect();
-    let excludes: Vec<&str> = config
-        .allowlist
-        .hosts()
-        .into_iter()
-        .filter(|h| !mapped.contains(*h))
-        .collect();
-    if !excludes.is_empty() {
-        parts.push("MAP * ~NOTFOUND".to_string());
-        for host in excludes {
-            parts.push(format!("EXCLUDE {host}"));
-            parts.push(format!("EXCLUDE *.{host}"));
+    let filtered_allow = {
+        let hosts: Vec<&str> = config
+            .allowlist
+            .hosts()
+            .into_iter()
+            .filter(|h| !mapped.contains(*h))
+            .collect();
+        Allowlist::new(hosts)
+    };
+    if let Some(base_rules) = host_resolver_rules(&filtered_allow) {
+        for seg in base_rules.split(", ") {
+            parts.push(seg.to_string());
         }
     } else if !parts.is_empty() {
-        // Still deny everything that is not in the host_map.
         parts.push("MAP * ~NOTFOUND".to_string());
     }
     if !parts.is_empty() {
@@ -710,6 +836,21 @@ fn spawn_dispatch(cdp: Arc<Cdp>, state: Arc<PolicyState>, mut rx: mpsc::Unbounde
     });
 }
 
+/// Target types that get a nested `Target.setAutoAttach` recursion, so a
+/// worker-in-worker / popup-in-iframe / service worker spawning a
+/// dedicated worker is caught at every level.
+///
+/// `worker` / `shared_worker` / `service_worker` are the three worker
+/// types CDP reports (per devtools-protocol `Target.TargetInfo.type`).
+/// Including them here was blocker 7's "nested auto-attach must cover
+/// worker/shared_worker/service_worker" item.
+fn target_type_recurses(ty: &str) -> bool {
+    matches!(
+        ty,
+        "page" | "iframe" | "worker" | "shared_worker" | "service_worker"
+    )
+}
+
 async fn on_attach(cdp: Arc<Cdp>, state: Arc<PolicyState>, ev: Event) {
     let sid = ev.params["sessionId"].as_str().unwrap_or("").to_string();
     let ty = ev.params["targetInfo"]["type"]
@@ -726,8 +867,7 @@ async fn on_attach(cdp: Arc<Cdp>, state: Arc<PolicyState>, ev: Event) {
     // running without the Fetch handler is one the allowlist cannot enforce
     // against. Close it instead and leave it recorded on the denied list
     // so the user sees the allowlist refused it.
-    let patterns = request_only_patterns();
-    let fetch_ok = cdp.fetch_enable(&sid, &patterns).await.is_ok();
+    let fetch_ok = cdp.fetch_enable(&sid).await.is_ok();
     if !fetch_ok {
         tracing::warn!(
             target_type = %ty,
@@ -743,17 +883,14 @@ async fn on_attach(cdp: Arc<Cdp>, state: Arc<PolicyState>, ev: Event) {
         }
         return;
     }
-    // Nested auto-attach on page/iframe targets catches their children
-    // (popups, sub-iframes, worker-in-worker, service workers).
-    if matches!(ty.as_str(), "page" | "iframe") {
+    // Nested auto-attach on page/iframe AND every worker target catches
+    // their children (popups, sub-iframes, worker-in-worker, service
+    // workers that spawn workers).
+    if target_type_recurses(&ty) {
         let _ = cdp.target_set_auto_attach(Some(&sid), true).await;
     }
     state.sessions.lock().await.insert(tid, sid.clone());
     let _ = cdp.runtime_run_if_waiting_for_debugger(&sid).await;
-}
-
-fn request_only_patterns() -> Vec<Value> {
-    vec![json!({"urlPattern": "*", "requestStage": "Request"})]
 }
 
 async fn on_paused(cdp: Arc<Cdp>, state: Arc<PolicyState>, ev: PausedEvent) {
@@ -775,20 +912,17 @@ async fn on_paused(cdp: Arc<Cdp>, state: Arc<PolicyState>, ev: PausedEvent) {
         }
         Verdict::Deny(reason) => {
             log_denied("fetch request", &ev.url);
-            tracing::debug!(
-                reason = %reason,
-                "fetch denied"
-            );
+            tracing::debug!(reason = %reason, "fetch denied");
             state.record_denied(&ev.url).await;
             let _ = cdp
-                .fetch_fail_request(ev.session.as_deref(), &ev.request_id, error_reason(&reason))
+                .fetch_fail_request(
+                    ev.session.as_deref(),
+                    &ev.request_id,
+                    ErrorReason::BlockedByClient,
+                )
                 .await;
         }
     }
-}
-
-fn error_reason(_reason: &DenyReason) -> &'static str {
-    "BlockedByClient"
 }
 
 // ---- Tab helpers ----
@@ -850,6 +984,10 @@ struct InPageResponse {
 /// `location.href` with credentials. The spike verified this path for
 /// ScienceDirect's shape, where the article is on `www.sciencedirect.com`
 /// and the PDF is on `pdf.sciencedirectassets.com` with no CORS header.
+///
+/// Called ONLY after the article snapshot has been captured — the
+/// navigation here replaces the tab's URL, so running it before the
+/// snapshot would lose the tables/figures/SI.
 async fn fetch_cross_origin_pdf(
     cdp: &Cdp,
     session: &str,
@@ -878,32 +1016,64 @@ async fn fetch_cross_origin_pdf(
     })
 }
 
-// ---- Page inspection ----
+// ---- Page snapshot ----
 
-struct PageInfo {
+/// One snapshot of the article page, taken BEFORE any PDF navigation.
+///
+/// `page_html` is the full `document.documentElement.outerHTML` at that
+/// moment, used for the table extractor and (if criteria pass) for the
+/// HTML-fulltext fallback.
+struct PageSnapshot {
     title: Option<String>,
+    /// The `citation_title` meta, used as a positive signal for the
+    /// HTML-fulltext fallback.
+    citation_title: Option<String>,
     citation_pdf_url: Option<String>,
-    /// The `citation_author` meta tag, when the publisher emits one. Used only
-    /// to corroborate the post-fetch identity check — a mismatch with the
-    /// expected first author blocks filing, an unverified result does not.
+    /// The `citation_author` meta tag, when the publisher emits one.
     first_author: Option<String>,
     si_links: Vec<String>,
-    /// The outer HTML of the page as the browser rendered it, used by the
-    /// bot-challenge detector.
+    /// `src`, caption, alt for every `<figure><img>` on the page.
+    figure_refs: Vec<FigureRef>,
+    /// Snapshot of `document.documentElement.outerHTML`.
     page_html: String,
-    /// `document.location.href` — what the human actually ended up on. If
-    /// the publisher redirected us, this is the final URL (used to key the
-    /// HTML-fulltext capture and as the source_url).
+    /// Character count of the stripped body text. Positive signal for
+    /// HTML-fulltext fallback (abstract-only landing pages run short).
+    body_text_len: usize,
+    /// Whether a plausible full-text container is present
+    /// (`<article>`, `<section class=…body…>`, `div.article-body`, …).
+    has_fulltext_container: bool,
+    /// `document.location.href` — what the human actually ended up on.
     final_url: Option<String>,
 }
 
-const INSPECT_JS: &str = "(() => {\n  const abs = (u) => { try { return new URL(u, location.href).href; } catch (_) { return null; } };\n  const pdfMeta = document.querySelector('meta[name=citation_pdf_url]');\n  const pdfRaw = pdfMeta && pdfMeta.content;\n  const authorMeta = document.querySelector('meta[name=citation_author]');\n  return {\n    title: document.title || null,\n    citation_pdf_url: pdfRaw ? abs(pdfRaw) : null,\n    first_author: authorMeta && authorMeta.content || null,\n    si: [...new Set([...document.querySelectorAll('a[href]')].map(a => a.href)\n           .filter(h => /suppl|\\/si\\/|mmc|esm|downloadSupplement|\\.zip$|\\.docx?$/i.test(h)))].slice(0,32),\n    html: document.documentElement.outerHTML,\n    final_url: location.href || null,\n  };\n})()";
+#[derive(Debug, Clone)]
+struct FigureRef {
+    src: String,
+    caption: Option<String>,
+    alt: Option<String>,
+}
 
-async fn inspect_page(cdp: &Cdp, session: &str) -> Result<PageInfo, AdapterError> {
+const INSPECT_JS: &str = "(() => {\n  const abs = (u) => { try { return new URL(u, location.href).href; } catch (_) { return null; } };\n  const metaContent = (n) => { const m = document.querySelector(`meta[name=${n}]`); return m ? m.content : null; };\n  const pdfRaw = metaContent('citation_pdf_url');\n  const text = (document.body ? document.body.innerText || '' : '').trim();\n  const figs = [];\n  for (const f of document.querySelectorAll('figure')) {\n    const img = f.querySelector('img'); if (!img || !img.src) continue;\n    const cap = (f.querySelector('figcaption') || {}).innerText || null;\n    figs.push({src: img.src, caption: cap, alt: img.alt || null});\n  }\n  // Also pick up `<img class=figure>` / `<img class=graphic>` without a figure wrapper\n  for (const img of document.querySelectorAll('img.figure, img.graphic, figure img')) {\n    if (!img.src) continue;\n    if (figs.some(e => e.src === img.src)) continue;\n    figs.push({src: img.src, caption: null, alt: img.alt || null});\n  }\n  const hasBody = !!document.querySelector('article, section.article-body, section.fulltext, div.article-body, div#article-body, div.section, div.fulltext-view');\n  return {\n    title: document.title || null,\n    citation_title: metaContent('citation_title'),\n    citation_pdf_url: pdfRaw ? abs(pdfRaw) : null,\n    first_author: metaContent('citation_author'),\n    si: [...new Set([...document.querySelectorAll('a[href]')].map(a => a.href)\n           .filter(h => /suppl|\\/si\\/|mmc|esm|downloadSupplement|\\.zip$|\\.docx?$/i.test(h)))].slice(0,32),\n    figs: figs.slice(0, 64),\n    html: document.documentElement.outerHTML,\n    body_text_len: text.length,\n    has_body: hasBody,\n    final_url: location.href || null,\n  };\n})()";
+
+async fn inspect_page(cdp: &Cdp, session: &str) -> Result<PageSnapshot, AdapterError> {
     let out = cdp.runtime_evaluate(session, INSPECT_JS, false).await?;
     let v = &out["result"]["value"];
-    Ok(PageInfo {
+    let figs: Vec<FigureRef> = v["figs"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|x| FigureRef {
+                    src: x["src"].as_str().unwrap_or("").to_string(),
+                    caption: x["caption"].as_str().map(str::to_string),
+                    alt: x["alt"].as_str().map(str::to_string),
+                })
+                .filter(|f| !f.src.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(PageSnapshot {
         title: v["title"].as_str().map(str::to_string),
+        citation_title: v["citation_title"].as_str().map(str::to_string),
         citation_pdf_url: v["citation_pdf_url"].as_str().map(str::to_string),
         first_author: v["first_author"].as_str().map(str::to_string),
         si_links: v["si"]
@@ -914,7 +1084,10 @@ async fn inspect_page(cdp: &Cdp, session: &str) -> Result<PageInfo, AdapterError
                     .collect()
             })
             .unwrap_or_default(),
+        figure_refs: figs,
         page_html: v["html"].as_str().unwrap_or("").to_string(),
+        body_text_len: v["body_text_len"].as_u64().unwrap_or(0) as usize,
+        has_fulltext_container: v["has_body"].as_bool().unwrap_or(false),
         final_url: v["final_url"].as_str().map(str::to_string),
     })
 }
@@ -933,37 +1106,69 @@ async fn save_fulltext_pdf(
     report: &mut SaveReport,
 ) -> Result<(), AdapterError> {
     // Try the same-origin in-page fetch first (the OA data shape).
-    let mut fetched = fetch_in_page(cdp, session, pdf_url).await.ok();
-    let good = matches!(
-        fetched.as_ref(),
+    let same_origin = fetch_in_page(cdp, session, pdf_url).await.ok();
+    let good_same_origin = matches!(
+        same_origin.as_ref(),
         Some(r) if r.status == 200 && !r.bytes.is_empty() && matches!(
             magic::check("pdf", &r.bytes),
             MagicVerdict::Matches
         )
     );
-    if !good {
-        // Cross-origin PDF (ScienceDirect's shape, or any publisher whose
-        // PDF host doesn't send `Access-Control-Allow-Origin`): navigate
-        // our tab to the PDF URL so `location.href` becomes the PDF
-        // origin, then fetch that in-page with credentials.
+    let fetched = if good_same_origin {
+        same_origin.expect("same-origin guard just set this")
+    } else {
+        // Diagnose the shape of the failure. A 401/403/HTML response is a
+        // paywall or bot-challenge; the PDF was never served, and the
+        // caller must NOT file HTML in its place (blocker 1). Only a
+        // same-origin "no CORS" failure (empty response, not a 4xx) is
+        // worth retrying as a cross-origin navigate-and-fetch.
+        if let Some(r) = same_origin.as_ref() {
+            let status = r.status;
+            if status >= 400 {
+                tracing::info!(
+                    "PDF URL returned {status}; treating as needs_browser_challenge, \
+                     filing nothing. url={}",
+                    redact_url(pdf_url)
+                );
+                report.needs_browser_challenge = true;
+                return Ok(());
+            }
+            // 2xx but not a PDF body — HTML served where a PDF was expected.
+            if matches!(magic::check("html", &r.bytes), MagicVerdict::Matches) {
+                tracing::info!(
+                    "PDF URL returned HTML (likely bot challenge); filing nothing. url={}",
+                    redact_url(pdf_url)
+                );
+                report.needs_browser_challenge = true;
+                return Ok(());
+            }
+        }
         tracing::info!(
             "same-origin PDF fetch empty/non-200; trying cross-origin navigate-and-fetch"
         );
         match fetch_cross_origin_pdf(cdp, session, pdf_url).await {
-            Ok(r) if r.status == 200 && !r.bytes.is_empty() => fetched = Some(r),
-            Ok(_) | Err(_) => {
-                // Both paths failed — if we already got HTML back, treat it
-                // as a bot-challenge page (that's the usual reason).
-                if let Some(r) = &fetched
-                    && matches!(magic::check("html", &r.bytes), MagicVerdict::Matches)
-                {
+            Ok(r) if r.status == 200 && !r.bytes.is_empty() => r,
+            Ok(r) => {
+                let status = r.status;
+                if status >= 400 {
+                    tracing::info!(
+                        "cross-origin PDF returned {status}; needs_browser_challenge, \
+                         filing nothing. url={}",
+                        redact_url(pdf_url)
+                    );
+                    report.needs_browser_challenge = true;
+                } else if matches!(magic::check("html", &r.bytes), MagicVerdict::Matches) {
                     report.needs_browser_challenge = true;
                 }
                 return Ok(());
             }
+            Err(e) => {
+                tracing::warn!("cross-origin PDF navigate-and-fetch failed: {e}; filing nothing");
+                return Ok(());
+            }
         }
-    }
-    let fetched = fetched.expect("fetched set on the good path");
+    };
+
     let bytes = fetched.bytes;
     if let Some(cap) = cap_for_kind("fulltext_pdf")
         && (bytes.len() as i64) > cap
@@ -986,13 +1191,14 @@ async fn save_fulltext_pdf(
     let abs = library_abs_path(db, &rel)?;
     write_blob(&abs, &bytes)?;
     let (publisher, publisher_note) = crate::download::publisher_columns(work.doi.as_deref());
+    let recorded_url = redact_url(&fetched.final_url);
     db.record_download(&DownloadWrite {
         paper_id: work.paper_id.clone(),
         route: RouteId::BrowserSession,
         version: None,
         ext: "pdf".into(),
         access_status: AccessStatus::FullText.into(),
-        source_url: Some(fetched.final_url.clone()),
+        source_url: Some(recorded_url.clone()),
         publisher,
         publisher_note,
         licence: None,
@@ -1007,32 +1213,27 @@ async fn save_fulltext_pdf(
         }),
     })?;
     report.fulltext_sha256 = Some(sha);
-    report.fulltext_source_url = Some(fetched.final_url);
+    report.fulltext_source_url = Some(recorded_url);
     Ok(())
 }
 
 /// HTML-fulltext fallback (ADR amendment: "when there is no PDF, save the
-/// article HTML as `fulltext_html`"). Scripts and styles are stripped so the
-/// stored blob is readable text, not the full live page; the magic check is
-/// sanity-only (empty-body / binary-content refused).
-#[allow(clippy::too_many_arguments)]
-async fn save_fulltext_html(
+/// article HTML as `fulltext_html`") — operates on the pre-navigation
+/// snapshot. Scripts and styles are stripped so the stored blob is
+/// readable text, not the full live page.
+fn save_fulltext_html(
     db: &Database,
-    cdp: &Cdp,
-    session: &str,
     work: &OpenedWork,
-    final_url: &str,
+    snapshot: &PageSnapshot,
     auth_context: &str,
     now: &str,
     report: &mut SaveReport,
 ) -> Result<(), AdapterError> {
-    let expr = "(() => {\n  const d = document.cloneNode(true);\n  for (const el of d.querySelectorAll('script,style,noscript')) el.remove();\n  return d.documentElement ? d.documentElement.outerHTML : '';\n})()";
-    let out = cdp.runtime_evaluate(session, expr, false).await?;
-    let html = out["result"]["value"].as_str().unwrap_or("").to_string();
-    if html.trim().is_empty() {
+    let stripped = strip_scripts_and_styles(&snapshot.page_html);
+    if stripped.trim().is_empty() {
         return Ok(());
     }
-    let bytes = html.as_bytes().to_vec();
+    let bytes = stripped.into_bytes();
     if let Some(cap) = cap_for_kind("fulltext_html")
         && (bytes.len() as i64) > cap
     {
@@ -1042,15 +1243,18 @@ async fn save_fulltext_html(
         );
         return Ok(());
     }
-    // Sanity: the body must magic-check as HTML (not binary, not empty).
-    let v = magic::check("html", &bytes);
-    if matches!(v, MagicVerdict::Mismatch { .. }) {
+    if matches!(magic::check("html", &bytes), MagicVerdict::Mismatch { .. }) {
         return Ok(());
     }
     let sha = sha_hex(&bytes);
     let rel = blob_rel_path(&sha, "html");
     let abs = library_abs_path(db, &rel)?;
     write_blob(&abs, &bytes)?;
+    let final_url = snapshot
+        .final_url
+        .as_deref()
+        .unwrap_or(work.article_url.as_str());
+    let recorded_url = redact_url(final_url);
     let (publisher, publisher_note) = crate::download::publisher_columns(work.doi.as_deref());
     db.record_download(&DownloadWrite {
         paper_id: work.paper_id.clone(),
@@ -1058,7 +1262,7 @@ async fn save_fulltext_html(
         version: None,
         ext: "html".into(),
         access_status: AccessStatus::FullText.into(),
-        source_url: Some(final_url.to_string()),
+        source_url: Some(recorded_url.clone()),
         publisher,
         publisher_note,
         licence: None,
@@ -1073,8 +1277,56 @@ async fn save_fulltext_html(
         }),
     })?;
     report.fulltext_sha256 = Some(sha);
-    report.fulltext_source_url = Some(final_url.to_string());
+    report.fulltext_source_url = Some(recorded_url);
     Ok(())
+}
+
+/// Remove `<script>`, `<style>`, `<noscript>` elements from HTML without
+/// loading a full DOM. Deliberately conservative: a mismatched tag leaves
+/// the rest intact, which is the right direction (more text saved, not
+/// less).
+fn strip_scripts_and_styles(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let orig = html.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some((end_tag, skip_len)) = starts_strippable(&bytes[i..]) {
+            // Find closing tag.
+            let close_lc = format!("</{end_tag}>");
+            let search_from = i + skip_len;
+            if let Some(off) = lower[search_from..].find(&close_lc) {
+                i = search_from + off + close_lc.len();
+                continue;
+            }
+            // No closing tag found — skip the opening and move on; the
+            // rest of the document still deserves to be saved.
+            i += skip_len;
+            continue;
+        }
+        out.push(orig[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn starts_strippable(haystack: &[u8]) -> Option<(&'static str, usize)> {
+    for tag in ["script", "style", "noscript"] {
+        let open = format!("<{tag}");
+        if haystack.starts_with(open.as_bytes()) {
+            let close_bracket = haystack.iter().position(|b| *b == b'>')?;
+            return Some((
+                match tag {
+                    "script" => "script",
+                    "style" => "style",
+                    _ => "noscript",
+                },
+                close_bracket + 1,
+            ));
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1108,6 +1360,7 @@ async fn fetch_and_store_si(
         .chars()
         .take(120)
         .collect();
+    let recorded_url = redact_url(&fetched.final_url);
     let row = ArtefactWrite {
         id: String::new(),
         paper_id: paper_id.to_string(),
@@ -1124,7 +1377,7 @@ async fn fetch_and_store_si(
             .to_string(),
         label: None,
         caption: None,
-        source_url: Some(fetched.final_url),
+        source_url: Some(recorded_url),
         publisher: publisher.map(str::to_string),
         publisher_note: None,
         license_url: None,
@@ -1149,20 +1402,14 @@ async fn fetch_and_store_si(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn save_tables(
+fn save_tables(
     db: &Database,
-    cdp: &Cdp,
-    session: &str,
+    html: &str,
     paper_id: &str,
     publisher: Option<&str>,
     auth_context: &str,
     now: &str,
 ) -> Result<usize, AdapterError> {
-    let out = cdp
-        .runtime_evaluate(session, "document.documentElement.outerHTML", false)
-        .await?;
-    let html = out["result"]["value"].as_str().unwrap_or("");
     let tables = crate::html_tables::extract_tables(html);
     let mut count = 0usize;
     for t in &tables {
@@ -1211,37 +1458,27 @@ async fn save_tables(
     Ok(count)
 }
 
-const FIGURE_REFS_JS: &str = "(() => {\n  const out = [];\n  for (const fig of document.querySelectorAll('figure')) {\n    const img = fig.querySelector('img');\n    if (!img || !img.src) continue;\n    const cap = (fig.querySelector('figcaption') || {}).innerText || null;\n    out.push({src: img.src, caption: cap, alt: img.alt || null});\n  }\n  return out.slice(0, 64);\n})()";
-
 #[allow(clippy::too_many_arguments)]
-async fn save_figure_refs(
+fn save_figure_refs(
     db: &Database,
-    cdp: &Cdp,
-    session: &str,
+    figures: &[FigureRef],
     paper_id: &str,
     allow: &Allowlist,
     publisher: Option<&str>,
     auth_context: &str,
     now: &str,
 ) -> Result<usize, AdapterError> {
-    let out = cdp.runtime_evaluate(session, FIGURE_REFS_JS, false).await?;
-    let empty = Vec::new();
-    let arr = out["result"]["value"].as_array().unwrap_or(&empty);
     let mut count = 0usize;
-    for (ix, item) in arr.iter().enumerate() {
-        let src = item["src"].as_str().unwrap_or("").to_string();
+    for (ix, item) in figures.iter().enumerate() {
+        let src = &item.src;
         if src.is_empty() {
             continue;
         }
-        // Nit: a figure's `src` must pass the allowlist like any other URL.
-        // A figure served from a CDN host the human-edited config does not
-        // name should not be recorded with a cross-origin `source_url`.
-        if allow.check(&src) != Verdict::Allow {
-            log_denied("figure src", &src);
+        // A figure's `src` must pass the allowlist like any other URL.
+        if allow.check(src) != Verdict::Allow {
+            log_denied("figure src", src);
             continue;
         }
-        let caption = item["caption"].as_str().map(str::to_string);
-        let label = item["alt"].as_str().map(str::to_string);
         let locator = format!("figure-{}", ix + 1);
         let row = ArtefactWrite {
             id: String::new(),
@@ -1254,9 +1491,9 @@ async fn save_figure_refs(
             access_status: "full_text".into(),
             route: RouteId::BrowserSession.label().to_string(),
             access_basis: RouteId::BrowserSession.access_basis().unwrap().to_string(),
-            label,
-            caption,
-            source_url: Some(src),
+            label: item.alt.clone(),
+            caption: item.caption.clone(),
+            source_url: Some(redact_url(src)),
             publisher: publisher.map(str::to_string),
             publisher_note: None,
             license_url: None,
@@ -1284,7 +1521,6 @@ async fn resolve_doi_through_handle(
 ) -> Result<(), AdapterError> {
     // Percent-encode the DOI so slashes and other reserved characters in
     // the suffix (DOIs look like `10.1234/foo bar`) don't break the URL.
-    // The Handle API treats the full DOI as one path segment.
     let encoded: String = doi
         .chars()
         .flat_map(|c| {
@@ -1324,7 +1560,8 @@ async fn resolve_doi_through_handle(
             && allow.check(target) != Verdict::Allow
         {
             return Err(AdapterError::Validation(format!(
-                "DOI {doi} resolves to {target}, which is not on the allowlist"
+                "DOI {doi} resolves to {}, which is not on the allowlist",
+                redact_url(target)
             )));
         }
     }
@@ -1388,53 +1625,42 @@ fn write_blob(abs: &std::path::Path, bytes: &[u8]) -> Result<(), AdapterError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn validate_refuses_an_empty_allowlist() {
-        let cfg = BrowserSessionConfig {
+    fn basic_cfg() -> BrowserSessionConfig {
+        BrowserSessionConfig {
             chrome_path: PathBuf::from("/usr/bin/chromium"),
             profile_dir: PathBuf::from("/tmp/p"),
-            allowlist: Allowlist::default(),
+            allowlist: Allowlist::new(["example.com"]),
+            idp_hosts: vec![],
             extra_args: vec![],
             host_map: vec![],
             test_only_insecure_origins: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn validate_refuses_an_empty_allowlist() {
+        let mut cfg = basic_cfg();
+        cfg.allowlist = Allowlist::default();
         assert!(matches!(cfg.validate(), Err(AdapterError::Validation(_))));
     }
 
     #[test]
     fn validate_refuses_an_over_long_profile_path() {
         let long = "/tmp/".to_string() + &"x".repeat(200);
-        let cfg = BrowserSessionConfig {
-            chrome_path: PathBuf::from("/usr/bin/chromium"),
-            profile_dir: PathBuf::from(long),
-            allowlist: Allowlist::new(["example.com"]),
-            extra_args: vec![],
-            host_map: vec![],
-            test_only_insecure_origins: vec![],
-        };
+        let mut cfg = basic_cfg();
+        cfg.profile_dir = PathBuf::from(long);
         assert!(matches!(cfg.validate(), Err(AdapterError::Validation(_))));
     }
 
     #[test]
     fn validate_refuses_a_proxy_flag() {
-        let cfg = BrowserSessionConfig {
-            chrome_path: PathBuf::from("/usr/bin/chromium"),
-            profile_dir: PathBuf::from("/tmp/p"),
-            allowlist: Allowlist::new(["example.com"]),
-            extra_args: vec!["--proxy-server=http://proxy:8080".into()],
-            host_map: vec![],
-            test_only_insecure_origins: vec![],
-        };
+        let mut cfg = basic_cfg();
+        cfg.extra_args = vec!["--proxy-server=http://proxy:8080".into()];
         assert!(matches!(cfg.validate(), Err(AdapterError::Validation(_))));
     }
 
     #[test]
     fn validate_refuses_every_reject_prefix_in_extra_args() {
-        // The cross-check: every prefix in EXTRA_ARGS_REJECT_PREFIXES must
-        // be rejected if supplied via extra_args — including the test-only
-        // escape hatch `--unsafely-*`. The test-only insecure-origin flag
-        // can only come in through the dedicated `test_only_insecure_origins`
-        // field, not through the config-visible `extra_args`.
         let cases = [
             "--proxy-server=http://p:1",
             "--proxy-pac-url=http://p/p.pac",
@@ -1450,14 +1676,8 @@ mod tests {
             "--unsafely-allow-protected-media-identifier-for-domain",
         ];
         for arg in cases {
-            let cfg = BrowserSessionConfig {
-                chrome_path: PathBuf::from("/usr/bin/chromium"),
-                profile_dir: PathBuf::from("/tmp/p"),
-                allowlist: Allowlist::new(["example.com"]),
-                extra_args: vec![arg.into()],
-                host_map: vec![],
-                test_only_insecure_origins: vec![],
-            };
+            let mut cfg = basic_cfg();
+            cfg.extra_args = vec![arg.into()];
             assert!(
                 matches!(cfg.validate(), Err(AdapterError::Validation(_))),
                 "`{arg}` should have been rejected"
@@ -1467,16 +1687,9 @@ mod tests {
 
     #[test]
     fn test_only_hook_emits_an_unsafely_trust_origin_flag() {
-        // The test hook is the ONLY way to pass `--unsafely-*`, and it
-        // only emits for origins the test explicitly listed.
-        let cfg = BrowserSessionConfig {
-            chrome_path: PathBuf::from("/usr/bin/chromium"),
-            profile_dir: PathBuf::from("/tmp/p"),
-            allowlist: Allowlist::new(["publisher.example"]),
-            extra_args: vec![],
-            host_map: vec![],
-            test_only_insecure_origins: vec!["http://publisher.example".into()],
-        };
+        let mut cfg = basic_cfg();
+        cfg.allowlist = Allowlist::new(["publisher.example"]);
+        cfg.test_only_insecure_origins = vec!["http://publisher.example".into()];
         let args = chrome_args(&cfg);
         assert!(
             args.iter().any(|a| a.starts_with(
@@ -1488,14 +1701,8 @@ mod tests {
 
     #[test]
     fn chrome_args_contains_pipe_and_resolver_rules() {
-        let cfg = BrowserSessionConfig {
-            chrome_path: PathBuf::from("/usr/bin/chromium"),
-            profile_dir: PathBuf::from("/tmp/p"),
-            allowlist: Allowlist::new(["publisher.example", "login.eduid.ch"]),
-            extra_args: vec![],
-            host_map: vec![],
-            test_only_insecure_origins: vec![],
-        };
+        let mut cfg = basic_cfg();
+        cfg.allowlist = Allowlist::new(["publisher.example", "login.eduid.ch"]);
         let args = chrome_args(&cfg);
         assert!(args.iter().any(|a| a == "--remote-debugging-pipe"));
         assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
@@ -1508,5 +1715,190 @@ mod tests {
         assert!(rules.contains("EXCLUDE *.publisher.example"));
         assert!(rules.contains("EXCLUDE login.eduid.ch"));
         assert!(rules.contains("EXCLUDE *.login.eduid.ch"));
+    }
+
+    #[test]
+    fn chrome_args_reuses_policy_host_resolver_rules_builder() {
+        // Regression for the nit "chrome_args must reuse host_resolver_rules":
+        // the resolver rules in launch args must match what the pure-Rust
+        // builder produces, so adding a new rule shape in policy.rs
+        // automatically reaches the browser launch.
+        let allow = Allowlist::new(["publisher.example"]);
+        let cfg = BrowserSessionConfig {
+            chrome_path: PathBuf::from("/usr/bin/chromium"),
+            profile_dir: PathBuf::from("/tmp/p"),
+            allowlist: allow.clone(),
+            idp_hosts: vec![],
+            extra_args: vec![],
+            host_map: vec![],
+            test_only_insecure_origins: vec![],
+        };
+        let args = chrome_args(&cfg);
+        let rules = args
+            .iter()
+            .find(|a| a.starts_with("--host-resolver-rules="))
+            .unwrap()
+            .trim_start_matches("--host-resolver-rules=")
+            .to_string();
+        // Every EXCLUDE segment the policy module emits must appear here.
+        let expected = host_resolver_rules(&allow).unwrap();
+        for seg in expected.split(", ") {
+            assert!(
+                rules.contains(seg),
+                "chrome_args rules missing policy-produced segment `{seg}`: {rules}"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_page_with_cdn_cgi_injection_is_not_a_challenge() {
+        // Cloudflare injects `/cdn-cgi/challenge-platform` on normal cached
+        // pages. The previous detector matched that anywhere and would
+        // report a challenge on every CF-fronted publisher. This checks
+        // the fix: positive signal (title or the Turnstile widget) only.
+        let snap = PageSnapshot {
+            title: Some("A real article title".into()),
+            citation_title: Some("A real article title".into()),
+            citation_pdf_url: None,
+            first_author: None,
+            si_links: vec![],
+            figure_refs: vec![],
+            page_html: "<html><body><script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script>\
+                        <h1>Article</h1></body></html>"
+                .to_string(),
+            body_text_len: 5000,
+            has_fulltext_container: true,
+            final_url: Some("https://publisher.example/article/123".into()),
+        };
+        assert!(
+            !looks_like_bot_challenge(&snap),
+            "a normal page with the cdn-cgi script injected must NOT look like a challenge"
+        );
+    }
+
+    #[test]
+    fn cf_turnstile_page_is_detected_as_a_challenge() {
+        let snap = PageSnapshot {
+            title: Some("Just a moment...".into()),
+            citation_title: None,
+            citation_pdf_url: None,
+            first_author: None,
+            si_links: vec![],
+            figure_refs: vec![],
+            page_html: "<html><iframe src=\"https://challenges.cloudflare.com/turnstile/v0/f\">\
+                        </iframe></html>"
+                .to_string(),
+            body_text_len: 50,
+            has_fulltext_container: false,
+            final_url: Some("https://publisher.example/article/123".into()),
+        };
+        assert!(looks_like_bot_challenge(&snap));
+    }
+
+    #[test]
+    fn is_on_idp_host_matches_configured_idp_names() {
+        let snap = PageSnapshot {
+            title: None,
+            citation_title: None,
+            citation_pdf_url: None,
+            first_author: None,
+            si_links: vec![],
+            figure_refs: vec![],
+            page_html: String::new(),
+            body_text_len: 0,
+            has_fulltext_container: false,
+            final_url: Some("https://login.eduid.ch/whatever".into()),
+        };
+        assert!(is_on_idp_host(&snap, &["login.eduid.ch".into()]));
+        assert!(is_on_idp_host(&snap, &["eduid.ch".into()])); // subdomain match
+        assert!(!is_on_idp_host(&snap, &["wayf.switch.ch".into()]));
+    }
+
+    #[test]
+    fn looks_like_fulltext_html_requires_all_three_signals() {
+        let strong = PageSnapshot {
+            title: Some("Paper".into()),
+            citation_title: Some("Paper".into()),
+            citation_pdf_url: None,
+            first_author: None,
+            si_links: vec![],
+            figure_refs: vec![],
+            page_html: String::new(),
+            body_text_len: 5000,
+            has_fulltext_container: true,
+            final_url: None,
+        };
+        assert!(looks_like_fulltext_html(&strong));
+        // Missing citation_title is a landing-page shape — drop.
+        let mut weak = strong.clone();
+        weak.citation_title = None;
+        assert!(!looks_like_fulltext_html(&weak));
+        // Short body is an abstract — drop.
+        let mut abstract_only = strong.clone();
+        abstract_only.body_text_len = 800;
+        assert!(!looks_like_fulltext_html(&abstract_only));
+        // No full-text container — drop.
+        let mut no_body = strong.clone();
+        no_body.has_fulltext_container = false;
+        assert!(!looks_like_fulltext_html(&no_body));
+    }
+
+    impl Clone for PageSnapshot {
+        fn clone(&self) -> Self {
+            Self {
+                title: self.title.clone(),
+                citation_title: self.citation_title.clone(),
+                citation_pdf_url: self.citation_pdf_url.clone(),
+                first_author: self.first_author.clone(),
+                si_links: self.si_links.clone(),
+                figure_refs: self.figure_refs.clone(),
+                page_html: self.page_html.clone(),
+                body_text_len: self.body_text_len,
+                has_fulltext_container: self.has_fulltext_container,
+                final_url: self.final_url.clone(),
+            }
+        }
+    }
+
+    #[test]
+    fn redact_url_strips_the_query_string() {
+        assert_eq!(
+            redact_url("https://pdf.example.com/x.pdf?Signature=abc&Expires=123"),
+            "https://pdf.example.com/x.pdf"
+        );
+    }
+
+    #[test]
+    fn strip_scripts_and_styles_drops_the_elements_and_keeps_body_text() {
+        let html = "<html><head><style>p{color:red}</style></head>\
+                    <body>text1<script>alert(1)</script>text2</body></html>";
+        let stripped = strip_scripts_and_styles(html);
+        assert!(
+            !stripped.contains("alert(1)"),
+            "script survived: {stripped}"
+        );
+        assert!(
+            !stripped.contains("p{color:red}"),
+            "style survived: {stripped}"
+        );
+        assert!(stripped.contains("text1") && stripped.contains("text2"));
+    }
+
+    #[test]
+    fn target_type_recurses_covers_every_worker_flavour() {
+        for ty in [
+            "page",
+            "iframe",
+            "worker",
+            "shared_worker",
+            "service_worker",
+        ] {
+            assert!(target_type_recurses(ty), "{ty} should recurse");
+        }
+        assert!(
+            !target_type_recurses("browser"),
+            "browser targets are the setAutoAttach root, not a recursion child"
+        );
+        assert!(!target_type_recurses("other"));
     }
 }

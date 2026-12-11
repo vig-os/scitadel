@@ -652,6 +652,19 @@ pub fn load_config() -> Config {
     load_config_with(&cli_workspace_root(), &PatentsViewEnv::from_process())
 }
 
+/// Absolute path to the workspace `config.toml` (`<workspace>/.scitadel/config.toml`).
+///
+/// Workspace discovery goes through `project::find_cli_project_root` and
+/// is driven by the `.scitadel/` marker (with `SCITADEL_WORKSPACE` as an
+/// explicit override); `SCITADEL_DB` does NOT influence it. The
+/// browser-session tier (ADR-007 §5) loads its config.toml through this
+/// function so that pointing `SCITADEL_DB` at a side database never
+/// swaps in a different `chrome_path`, `extra_args` or allowlist.
+#[must_use]
+pub fn workspace_config_path() -> PathBuf {
+    cli_workspace_root().join(".scitadel").join("config.toml")
+}
+
 /// Load configuration with an explicit workspace root and patentsview
 /// env snapshot (#268).
 ///

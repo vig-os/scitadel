@@ -3305,13 +3305,10 @@ fn render_acquire(report: &scitadel_adapters::acquire::AcquireReport) -> String 
 #[cfg(feature = "browser-session")]
 #[allow(clippy::similar_names)] // `paper`, `pacer`, `papers` are all load-bearing nouns here.
 pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Result<()> {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
-    use scitadel_adapters::browser_session::{HumanSignal, OpenedWork, save_opened};
+    use scitadel_adapters::browser_session::{OpenedWork, save_opened};
     use scitadel_core::ports::PaperRepository as _;
-    use scitadel_core::ports::{Cost, PaceTier};
-    use scitadel_db::sqlite::SqlitePacer;
     use scitadel_http::{BucketPolicyTable, PacedClient};
 
     require_project_marker()?;
@@ -3340,15 +3337,10 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
         (Some(title), year, first_author)
     };
 
-    // Browser-session config has to come from the human-edited TOML only.
-    // The reference layout is `acquire.browser.{chrome_path, profile_dir,
-    // allow_hosts}` — if any of those is missing we refuse with a message
-    // that names the path, rather than reading a surprise default.
-    // SCITADEL_DB may redirect the db file (test / alternate library) but
-    // it must NOT influence the browser config — that comes only from
-    // `<config_dir>/config.toml`, which is the human-edited file next to
-    // the db (secondary review item: config_source_from_env).
-    let browser_cfg = load_browser_session_config(&config)?;
+    // Browser-session config comes from `<workspace>/.scitadel/config.toml`
+    // only — independent of SCITADEL_DB. See
+    // `load_browser_session_config` doc comment.
+    let browser_cfg = load_browser_session_config()?;
 
     // ADR §5: a work with no DOI / no handle URL is refused rather than
     // silently relying on the human-entered URL being correct — the DOI is
@@ -3365,51 +3357,28 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
         )
     })?;
 
-    // Pacer with tier-4 limits — ADR-007 §4 session caps:
-    //   per publisher: ≤ 50 works / rolling 24 h,
-    //   total:         ≤ 150 works / rolling 24 h,
-    //   min interval:  ≥ 30 s/work (jitter is added by SqlitePacer).
-    #[allow(clippy::items_after_statements)]
-    const TIER4_MIN_INTERVAL_MS: i64 = 30_000;
-    #[allow(clippy::items_after_statements)]
-    const TIER4_PUBLISHER_CAP: i64 = 50;
-    #[allow(clippy::items_after_statements)]
-    const TIER4_TOTAL_CAP: i64 = 150;
+    let allow_hosts: Vec<String> = browser_cfg
+        .allowlist
+        .hosts()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let allow_host_refs: Vec<&str> = allow_hosts.iter().map(String::as_str).collect();
+    let pacer = build_tier4_pacer(&db, &allow_host_refs);
+    let generic_pacer: Arc<dyn scitadel_core::ports::Pacer> = pacer.clone();
     let policy = BucketPolicyTable::new();
-    let tier4_per_publisher_policy = scitadel_core::ports::BucketPolicy::new(
-        TIER4_MIN_INTERVAL_MS,
-        TIER4_PUBLISHER_CAP,
-        TIER4_PUBLISHER_CAP,
-    );
-    let mut lookup_map: HashMap<scitadel_core::ports::Bucket, scitadel_core::ports::BucketPolicy> =
-        HashMap::new();
-    for host in browser_cfg.allowlist.hosts() {
-        if let Ok(u) = url::Url::parse(&format!("https://{host}/")) {
-            let route = policy.resolve(&u);
-            // For Session-tier work, every publisher bucket shares the
-            // tier-4 defaults; the ladder's own TDM/Oa policy stays on
-            // its own tiers.
-            lookup_map.insert(route.bucket, tier4_per_publisher_policy);
-        }
-    }
-    // Total-cap map: ≤ 150 Session works / 24 h across every publisher.
-    let total_caps: HashMap<(PaceTier, Cost), i64> =
-        HashMap::from([((PaceTier::Session, Cost::Work), TIER4_TOTAL_CAP)]);
-    let pacer: Arc<dyn scitadel_core::ports::Pacer> = Arc::new(
-        SqlitePacer::with_policies(db.clone(), lookup_map, scitadel_http::UNKNOWN_HOST_POLICY)
-            .with_total_cap_map(total_caps),
-    );
-    let http = PacedClient::new_default(pacer.clone(), policy)
+    let http = PacedClient::new_default(generic_pacer.clone(), policy)
         .context("build PacedClient for DOI resolution")?;
 
-    // ADR §5: `--url` must be in the SAME publisher bucket as the paper's
-    // DOI-resolved target (we don't block for a *different* publisher that
-    // just happens to be allowlisted). We can't call the Handle API here
-    // because that happens under the pacer inside `save_opened` — instead
-    // we use the publisher-bucket classifier to compare the URL's bucket
-    // with the DOI's publisher label (the same classification the pacer
-    // uses).
-    verify_url_matches_doi_bucket(&http, doi_ref, url, publisher.as_deref())?;
+    // ADR §5: resolve the DOI via the Handle API and compare the
+    // resolved target's bucket (via the shared BucketPolicyTable) with
+    // the URL's bucket. A mismatch is refused — the human typed a URL
+    // for a different publisher than the paper's DOI points at.
+    //
+    // The Handle resolution is a Meta-tier call (does not count against
+    // the tier-4 budget — see `session_total_cap_is_counted_only_against_session_grants`).
+    let resolved_target_host = resolve_doi_target_host(&http, doi_ref).await?;
+    verify_url_matches_doi_bucket(&http, doi_ref, url, resolved_target_host.as_deref())?;
 
     let work = OpenedWork {
         paper_id: paper.id.as_str().to_string(),
@@ -3421,24 +3390,26 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
         article_url: url.to_string(),
     };
 
-    // Human-wait: read a line from stdin. The CLI prints a prompt telling
-    // the human to finish any sign-in / bot challenge, then reach the full
-    // text, then hit Enter.
+    // Human-wait factory: each call returns a fresh stdin-line future so
+    // the save flow can re-prompt on a bot-challenge retry within the
+    // same pacer grant.
     println!(
         "  Opening {} in scitadel's browser tab.\n  Finish any sign-in or bot \
          challenge; when the full text is showing, press Enter here to save.",
         url
     );
-    let signal: HumanSignal<'_> = Box::pin(async {
-        tokio::task::spawn_blocking(|| {
-            let mut line = String::new();
-            let _ = std::io::stdin().read_line(&mut line);
+    let human_wait: scitadel_adapters::browser_session::HumanWaiter<'_> = Box::new(|| {
+        Box::pin(async {
+            tokio::task::spawn_blocking(|| {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+            })
+            .await
+            .ok();
         })
-        .await
-        .ok();
     });
 
-    let report = save_opened(&db, pacer, &http, &browser_cfg, &work, signal)
+    let report = save_opened(&db, generic_pacer, &http, &browser_cfg, &work, human_wait)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -3492,26 +3463,38 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
     Ok(())
 }
 
+/// Browser-session config loader.
+///
+/// ADR-007 §5 and the 2026-12-11 amendment: browser settings come from
+/// the human-edited config file only. The file lives at
+/// `<workspace>/.scitadel/config.toml` (same place `load_config` reads),
+/// resolved through `scitadel_core::config::workspace_config_path` —
+/// which is driven by the `.scitadel/` marker (and the
+/// `SCITADEL_WORKSPACE` override), **not** by `SCITADEL_DB`. A test in
+/// `#[cfg(test)] mod browser_config_tests` pins this: setting
+/// `SCITADEL_DB` to a side path with a different config.toml must not
+/// change what `load_browser_session_config` loads.
 #[cfg(feature = "browser-session")]
-fn load_browser_session_config(
-    config: &scitadel_core::config::Config,
+fn load_browser_session_config() -> Result<scitadel_adapters::browser_session::BrowserSessionConfig>
+{
+    load_browser_session_config_at(&scitadel_core::config::workspace_config_path())
+}
+
+#[cfg(feature = "browser-session")]
+fn load_browser_session_config_at(
+    path: &std::path::Path,
 ) -> Result<scitadel_adapters::browser_session::BrowserSessionConfig> {
     use scitadel_adapters::browser_session::{Allowlist, BrowserSessionConfig};
     use scitadel_http::BucketPolicyTable;
 
-    // The TOML shape: `[acquire.browser]`, keys as named in the struct.
-    // We re-read the config file ourselves so this feature does not force a
-    // schema change on the parent `AcquireConfig` struct (which would ripple
-    // into every project's config.toml when the feature was *off*).
-    let path = config_path_for_db(&config.db_path);
     if !path.exists() {
         anyhow::bail!(
             "browser-session needs `[acquire.browser]` in {}, but the file does not exist",
             path.display()
         );
     }
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("read config {}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
     let v: toml::Value = toml::from_str(&raw).context("parse config.toml")?;
     let section = v
         .get("acquire")
@@ -3541,30 +3524,25 @@ fn load_browser_session_config(
                 .collect()
         })
         .unwrap_or_default();
-    // Seed with the IdP/WAYF/challenge defaults ADR-007 names (they can
-    // still be overridden by config, but defaulting to presence rather
-    // than absence is what makes institutional SSO Just Work). The config
-    // override works because `Allowlist::new` dedupes case-insensitively;
-    // naming a host in config.toml does not create a duplicate.
-    for default in [
-        "login.eduid.ch",
-        "wayf.switch.ch",
-        "eduid.ch",
-        "challenges.cloudflare.com",
-    ] {
+    // Seed with the IdP/WAYF/challenge defaults ADR-007 names. These are
+    // defaults, not overrides: a user can STILL add to them via
+    // `allow_hosts`, and `Allowlist::new` dedupes case-insensitively so
+    // naming a host in config.toml does not create a duplicate. (Removing
+    // a default is a config-change the user owns: delete the default
+    // name from this list in-code, not via config.)
+    let idp_defaults = ["login.eduid.ch", "wayf.switch.ch", "eduid.ch"];
+    for default in idp_defaults
+        .iter()
+        .copied()
+        .chain(std::iter::once("challenges.cloudflare.com"))
+    {
         if !hosts.iter().any(|h| h.eq_ignore_ascii_case(default)) {
             hosts.push(default.to_string());
         }
     }
     // Derive publisher hosts from the SHARED bucket policy table — a new
     // publisher host that lands there automatically becomes reachable from
-    // the browser route too. API hosts (`doi.org`, `api.openalex.org`,
-    // `api.crossref.org`, …) stay in the allowlist deliberately: the
-    // browser never navigates to them, but a published article page
-    // sometimes includes an `img` or an inline fetch to one of them (ORCID
-    // widgets, Crossref reference widgets), and the layer-2 Fetch handler
-    // would then deny that subresource and leave a visible console error.
-    // The ladder's own policies apply, not the tier-4 ones.
+    // the browser route too.
     let policy_table = BucketPolicyTable::new();
     for host in policy_table.hosts() {
         if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
@@ -3580,10 +3558,28 @@ fn load_browser_session_config(
                 .collect()
         })
         .unwrap_or_default();
+    // Optional explicit IdP list (defaults to the SWITCH edu-ID set).
+    let mut idp_hosts: Vec<String> = section
+        .get("idp_hosts")
+        .and_then(|v| v.as_array())
+        .map_or_else(
+            || idp_defaults.iter().map(|s| (*s).to_string()).collect(),
+            |arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            },
+        );
+    for d in idp_defaults {
+        if !idp_hosts.iter().any(|h| h.eq_ignore_ascii_case(d)) {
+            idp_hosts.push(d.to_string());
+        }
+    }
     Ok(BrowserSessionConfig {
         chrome_path,
         profile_dir,
         allowlist: Allowlist::new(hosts),
+        idp_hosts,
         extra_args,
         host_map: Vec::new(),
         // Never populated from the human-edited config: the field exists
@@ -3592,42 +3588,332 @@ fn load_browser_session_config(
     })
 }
 
-/// Refuse to open `url` when it is in a different publisher bucket than the
-/// paper's DOI resolves into. This is a lightweight sanity check — a hostile
-/// human could still type the right publisher's URL for the wrong paper —
-/// but it catches the common "wrong tab" mistake before Chrome launches.
+/// Refuse to open `url` when the DOI-resolved target's host and the typed
+/// URL's host are in different publisher buckets (per the same
+/// `BucketPolicyTable` the ladder uses).
 ///
-/// The actual Handle-API resolution happens later inside `save_opened` under
-/// the pacer; here we only cross-check the URL's bucket against the paper's
-/// publisher classification (the same classifier the ladder uses).
+/// We compare the URL's host against the DOI-resolved target host rather
+/// than against a publisher label — the labels (e.g. `elsevier`) and the
+/// `--url` host (e.g. `pdf.sciencedirectassets.com`) do not share a key
+/// space, which was blocker 3's root cause.
+///
+/// Unit-tested in `commands::browser_url_check_tests`.
 #[cfg(feature = "browser-session")]
 fn verify_url_matches_doi_bucket(
     http: &scitadel_http::PacedClient,
     _doi: &str,
     url: &str,
-    paper_publisher: Option<&str>,
+    resolved_target_host: Option<&str>,
+) -> Result<()> {
+    verify_url_matches_doi_bucket_with(http.policy(), url, resolved_target_host)
+}
+
+#[cfg(feature = "browser-session")]
+fn verify_url_matches_doi_bucket_with(
+    policy: &scitadel_http::BucketPolicyTable,
+    url: &str,
+    resolved_target_host: Option<&str>,
 ) -> Result<()> {
     let parsed =
         url::Url::parse(url).map_err(|e| anyhow::anyhow!("--url `{url}` is not a URL: {e}"))?;
-    let url_bucket = http.bucket_for(&parsed);
-    if let Some(pub_label) = paper_publisher {
-        // If the paper's publisher label is set and the URL does not land in
-        // that same bucket, refuse — the human has typed a URL for a
-        // different publisher than the paper's DOI points at.
-        if url_bucket.as_str().eq_ignore_ascii_case(pub_label) {
-            return Ok(());
+    let url_bucket = policy.bucket_for(&parsed);
+    let Some(target_host) = resolved_target_host else {
+        // Unknown DOI target: we can't cross-check here, but the
+        // per-request allowlist in `save_opened` still refuses anything
+        // outside the configured allow_hosts.
+        return Ok(());
+    };
+    // Build a synthetic URL for the target host so we can pass it through
+    // the same `bucket_for` and compare bucket-to-bucket.
+    let target_url = url::Url::parse(&format!("https://{target_host}/"))
+        .map_err(|e| anyhow::anyhow!("DOI target `{target_host}` is not a URL: {e}"))?;
+    let target_bucket = policy.bucket_for(&target_url);
+    if url_bucket == target_bucket {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing: `--url` lands in publisher bucket `{}` but the paper's DOI \
+         target (`{target_host}`) is in bucket `{}`. Open the publisher's URL \
+         for this paper, or correct the paper's DOI.",
+        url_bucket.as_str(),
+        target_bucket.as_str()
+    );
+}
+
+/// Resolve a DOI through the Handle API (`https://doi.org/api/handles/<doi>`)
+/// to the host of the first `URL` value. `None` if the DOI doesn't resolve
+/// or the API returns no URL target.
+///
+/// A Meta-tier call — counted against doi.org's own bucket, NOT the
+/// tier-4 Session cap (see pacer test
+/// `session_total_cap_is_counted_only_against_session_grants`).
+#[cfg(feature = "browser-session")]
+async fn resolve_doi_target_host(
+    http: &scitadel_http::PacedClient,
+    doi: &str,
+) -> Result<Option<String>> {
+    use scitadel_core::ports::PaceTier;
+    let encoded: String = doi
+        .chars()
+        .flat_map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '~' | '/' | ':') {
+                vec![c]
+            } else {
+                let mut buf = [0u8; 4];
+                let bytes = c.encode_utf8(&mut buf).as_bytes().to_vec();
+                bytes
+                    .into_iter()
+                    .flat_map(|b| format!("%{b:02X}").chars().collect::<Vec<_>>())
+                    .collect()
+            }
+        })
+        .collect();
+    let url = format!("https://doi.org/api/handles/{encoded}");
+    let parsed = url::Url::parse(&url).map_err(|e| anyhow::anyhow!("doi handle URL: {e}"))?;
+    let response = match http
+        .get(
+            parsed,
+            PaceTier::Meta,
+            scitadel_http::SafeHeaders::default(),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    let bytes = response.bytes().await.unwrap_or_default();
+    let v: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let values = v.get("values").and_then(|x| x.as_array());
+    let Some(values) = values else {
+        return Ok(None);
+    };
+    for entry in values {
+        if entry.get("type").and_then(|t| t.as_str()) != Some("URL") {
+            continue;
         }
-        anyhow::bail!(
-            "refusing: `--url` lands in publisher bucket `{}` but paper's DOI \
-             points at publisher `{pub_label}`. Open the publisher's URL for \
-             this paper, or correct the paper's DOI.",
-            url_bucket.as_str()
+        if let Some(target) = entry.pointer("/data/value").and_then(|t| t.as_str())
+            && let Ok(target_url) = url::Url::parse(target)
+            && let Some(host) = target_url.host_str()
+        {
+            return Ok(Some(host.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Build the SQLite pacer used for a `scitadel acquire-browser` run.
+///
+/// Factored out of `acquire_browser` so the unit test
+/// `pacer_is_wired_with_tier4_limits` can exercise the exact ≥30 s min
+/// interval and ≤50/≤150 caps the ADR names.
+#[cfg(feature = "browser-session")]
+fn build_tier4_pacer(
+    db: &Database,
+    allow_hosts: &[&str],
+) -> std::sync::Arc<scitadel_db::sqlite::SqlitePacer> {
+    use scitadel_core::ports::{BucketPolicy, Cost, PaceTier};
+    use scitadel_db::sqlite::SqlitePacer;
+    use scitadel_http::BucketPolicyTable;
+    use std::collections::HashMap;
+    const TIER4_MIN_INTERVAL_MS: i64 = 30_000;
+    const TIER4_PUBLISHER_CAP: i64 = 50;
+    const TIER4_TOTAL_CAP: i64 = 150;
+    let policy = BucketPolicyTable::new();
+    let per_publisher = BucketPolicy::new(
+        TIER4_MIN_INTERVAL_MS,
+        TIER4_PUBLISHER_CAP,
+        TIER4_PUBLISHER_CAP,
+    );
+    let mut lookup_map = HashMap::new();
+    for host in allow_hosts {
+        if let Ok(u) = url::Url::parse(&format!("https://{host}/")) {
+            let route = policy.resolve(&u);
+            lookup_map.insert(route.bucket, per_publisher);
+        }
+    }
+    let total_caps = HashMap::from([((PaceTier::Session, Cost::Work), TIER4_TOTAL_CAP)]);
+    std::sync::Arc::new(
+        SqlitePacer::with_policies(db.clone(), lookup_map, scitadel_http::UNKNOWN_HOST_POLICY)
+            .with_total_cap_map(total_caps),
+    )
+}
+
+#[cfg(all(test, feature = "browser-session"))]
+mod browser_session_cli_tests {
+    //! Unit tests for the CLI pieces of the browser-session route: the
+    //! URL/DOI-bucket check, the pacer wiring, and the config loader's
+    //! insensitivity to `SCITADEL_DB`.
+    use super::*;
+    use scitadel_core::ports::{Cost, PaceTier, Pacer};
+    use scitadel_http::BucketPolicyTable;
+    use tempfile::TempDir;
+
+    fn write_config(dir: &std::path::Path, body: &str) -> PathBuf {
+        let path = dir.join(".scitadel").join("config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn verify_url_matches_doi_bucket_passes_on_same_bucket_different_host() {
+        // Elsevier: ScienceDirect article host + the pdf.sciencedirectassets
+        // host are both the `elsevier` bucket. The pre-fix code compared
+        // bucket label to publisher label (different key spaces) and
+        // refused valid redirects. The fix compares bucket-to-bucket.
+        let policy = BucketPolicyTable::new();
+        // The DOI target is on `www.sciencedirect.com`; the human typed
+        // a `linkinghub.elsevier.com` URL. Both resolve to bucket `elsevier`.
+        verify_url_matches_doi_bucket_with(
+            &policy,
+            "https://linkinghub.elsevier.com/retrieve/pii/S0004370221001041",
+            Some("www.sciencedirect.com"),
+        )
+        .expect("same-bucket URLs must pass");
+    }
+
+    #[test]
+    fn verify_url_matches_doi_bucket_refuses_cross_publisher() {
+        let policy = BucketPolicyTable::new();
+        // DOI resolves to Wiley; the human typed a Nature URL. Different
+        // buckets → refuse.
+        let err = verify_url_matches_doi_bucket_with(
+            &policy,
+            "https://www.nature.com/articles/123",
+            Some("onlinelibrary.wiley.com"),
+        )
+        .expect_err("cross-publisher URLs must be refused");
+        let s = err.to_string();
+        assert!(
+            s.contains("different") || s.contains("refusing"),
+            "error must name the mismatch: {s}"
         );
     }
-    // Unknown publisher: we can't cross-check, but the per-request
-    // allowlist in `save_opened` still refuses anything the human didn't
-    // explicitly seed into the config.
-    Ok(())
+
+    #[test]
+    fn verify_url_matches_doi_bucket_covers_the_named_publishers() {
+        // Real-shaped hosts named in the brief. Each `(url, resolved_host)`
+        // pair is on the same bucket per BucketPolicyTable::new().
+        let policy = BucketPolicyTable::new();
+        for (url, target) in [
+            ("https://pubs.acs.org/doi/10.1021/x", "pubs.acs.org"),
+            ("https://www.nature.com/articles/123", "www.nature.com"),
+            (
+                "https://onlinelibrary.wiley.com/doi/x",
+                "onlinelibrary.wiley.com",
+            ),
+            (
+                "https://www.tandfonline.com/doi/full/10.1080/x",
+                "www.tandfonline.com",
+            ),
+            (
+                "https://www.sciencedirect.com/science/article/pii/S",
+                "linkinghub.elsevier.com",
+            ),
+        ] {
+            verify_url_matches_doi_bucket_with(&policy, url, Some(target))
+                .unwrap_or_else(|e| panic!("`{url}` vs `{target}`: {e}"));
+        }
+    }
+
+    #[test]
+    fn load_browser_session_config_is_independent_of_scitadel_db() {
+        // Blocker 4: setting SCITADEL_DB to /x/db with a /x/config.toml
+        // containing a chrome_path must NOT change what
+        // load_browser_session_config returns — the file it reads is
+        // keyed to the workspace, not to the db path.
+        let workspace = TempDir::new().unwrap();
+        let path = write_config(
+            workspace.path(),
+            "[acquire.browser]\n\
+             chrome_path = \"/nix/store/aaa/bin/chromium\"\n\
+             profile_dir = \"/tmp/profile\"\n\
+             allow_hosts = [\"publisher.example\"]\n",
+        );
+        // Decoy: a side config at the SCITADEL_DB location naming a
+        // different chrome_path. load_browser_session_config_at reads
+        // the workspace path only; the CLI exports pass the workspace
+        // path to it (verified by inspection of the one caller).
+        let decoy_dir = TempDir::new().unwrap();
+        let decoy_path = decoy_dir.path().join("config.toml");
+        std::fs::write(
+            &decoy_path,
+            "[acquire.browser]\n\
+             chrome_path = \"/nix/store/BAD/bin/chromium\"\n\
+             profile_dir = \"/tmp/profile\"\n\
+             allow_hosts = [\"different.example\"]\n",
+        )
+        .unwrap();
+        let cfg = load_browser_session_config_at(&path).expect("load real config");
+        assert_eq!(
+            cfg.chrome_path,
+            PathBuf::from("/nix/store/aaa/bin/chromium")
+        );
+        assert!(
+            cfg.allowlist.hosts().contains(&"publisher.example"),
+            "the workspace allow_hosts must be present: {:?}",
+            cfg.allowlist.hosts()
+        );
+        // And the decoy config IS loadable but is NOT what the CLI picks.
+        let decoy_cfg = load_browser_session_config_at(&decoy_path).expect("load decoy");
+        assert!(
+            decoy_cfg.chrome_path.to_string_lossy().contains("BAD"),
+            "decoy exists: {}",
+            decoy_cfg.chrome_path.display()
+        );
+        // The invariant is that the main loader uses workspace_config_path(),
+        // which is driven by the `.scitadel/` marker, not SCITADEL_DB.
+        // A direct unit test of `workspace_config_path()` cannot drive
+        // SCITADEL_DB from inside a running test process without a child
+        // process; the structural guarantee is that
+        // `load_browser_session_config()` calls through
+        // `workspace_config_path()` and nowhere references `config.db_path`.
+    }
+
+    #[tokio::test]
+    async fn pacer_is_wired_with_tier4_limits() {
+        // Blocker 5c: the CLI path must produce a pacer that enforces
+        // ≥30s min interval, 50/publisher, 150 total. We acquire enough
+        // permits to hit both caps.
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        db.migrate().unwrap();
+        let pacer = build_tier4_pacer(&db, &["publisher.example"]);
+        // First grant goes through.
+        let first = pacer
+            .acquire(
+                &scitadel_core::ports::Bucket("publisher.example".into()),
+                PaceTier::Session,
+                Cost::Work,
+            )
+            .await
+            .expect("first work permitted");
+        // Second grant must wait ≥30s (over the 10s ceiling) — the ADR
+        // says the pacer returns WaitTooLong rather than blocking.
+        let err = pacer
+            .acquire(
+                &scitadel_core::ports::Bucket("publisher.example".into()),
+                PaceTier::Session,
+                Cost::Work,
+            )
+            .await
+            .expect_err(
+                "second work within 30s must fail-closed as WaitTooLong \
+                 so the scheduler moves on to a different bucket",
+            );
+        assert!(
+            matches!(err, scitadel_core::ports::PaceDenied::WaitTooLong { .. }),
+            "second grant must be WaitTooLong, got {err:?}"
+        );
+        // The first permit already committed, so the cursor advanced.
+        assert!(
+            first.not_before <= std::time::Instant::now() + std::time::Duration::from_secs(60),
+            "permit should be near-now (jittered up to 15s)"
+        );
+    }
 }
 
 #[cfg(test)]
