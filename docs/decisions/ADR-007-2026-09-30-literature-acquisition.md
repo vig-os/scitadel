@@ -960,3 +960,136 @@ spellings agree on every probe in `oa_live.rs`.
 copy of the same preprint. The two now *tie* on version and licence, so the fetch
 order decides, and Europe PMC is step 1. That is consistent with the fetch order
 and is left to it.
+
+## Amendment — 2026-12-11 — the browser spike (#255)
+
+*Proposed. The facts below are measured; R1 and R2 at the end need the
+maintainer's ruling before S4 (#256) is built on them. Evidence and a
+re-runnable probe: `spikes/255-browser-probe/`. Chromium 154.0.8037.97,
+headless and headed (Xvfb), from vm-dev, 2026-12-11.*
+
+### What was asked, and the answers
+
+**Can `chromiumoxide` drive scitadel's Chrome over
+`--remote-debugging-pipe`?** No. `chromiumoxide` 0.9.1 (latest) speaks
+WebSocket only: `Connection` holds a `WebSocketStream`, and `launch` adds
+`--remote-debugging-port` and parses the `ws://` URL from stderr. A loopback
+port is reachable by every local process and user for as long as the
+browser runs, which on a shared host is every other agent. The one fork
+with a pipe (`crawlberg-chromiumoxide` 0.10.0) is a single-vendor fork of a
+crate that would hold full control of the browser.
+
+**Can it enforce the allowlist?** Not as shipped, pipe or no pipe. Its
+handler resumes every auto-attached child target at once
+(`RunIfWaitingForDebugger` on `attachedToTarget`) and detaches from service
+workers, so a popup, a `target=_blank` link and a service worker's own
+`fetch` run before any `Fetch.enable` can be installed. Measured with its
+own `enable_request_intercept` and a blocking handler: `window.open`,
+`target=_blank` and the service worker's request reached the non-publisher
+origin (`run-local.sh --compare`).
+
+**What works.** A ~200-line transport of our own over the pipe (fd 3/4,
+NUL-framed JSON) using the generated types of `chromiumoxide_cdp` (same
+project, protocol types only). Browser-level
+`Target.setAutoAttach { waitForDebuggerOnStart: true, flatten: true }`, then
+on every `attachedToTarget`: `Fetch.enable` → nested `setAutoAttach` →
+`Runtime.runIfWaitingForDebugger`. Against a cookie-gated fixture publisher,
+headless and headed:
+
+| escape route | result |
+|---|---|
+| 302 to another origin, JS `location`, meta refresh, iframe, img | blocked |
+| `window.open`, `target=_blank` click, `sendBeacon`, `fetch` | blocked |
+| dedicated worker `fetch` (no `Fetch` domain on the worker; the parent page intercepts) | blocked |
+| service worker's own `fetch` (its target gets `Fetch.enable` before it runs) | blocked |
+| same, but targets resumed *before* `Fetch.enable` (`--naive`) | popup and `_blank` **escape** |
+
+So the allowlist depends on the attach order, not just on `Fetch.enable`;
+#256's redirect test must also cover popups, `_blank` and service workers.
+
+**#255 Q1 — `Fetch.getResponseBody` with the PDF viewer and service
+workers.** A navigated PDF is captured whole at the Response stage, headed
+(Chrome's viewer) and headless, including behind a cross-origin redirect
+(2 MiB, sha256 equal). A navigation *answered by a service worker* is
+invisible to the page session's interception; in-page `fetch` through the
+same worker works.
+
+**#255 Q2 — in-page `fetch(url, {credentials: 'include'})`.** Same-origin
+works and is fast: 2 MiB in 0.2 s, 8 MiB in 1.6 s, as base64 in one
+`Runtime.evaluate` result. It also works from a tab that is showing the PDF
+in the viewer (the document is the PDF's own origin). Cross-origin without
+CORS fails (`TypeError: Failed to fetch`). That is the
+`sciencedirect.com` → `pdf.sciencedirectassets.com` shape, so Elsevier's
+PDF must be captured from the navigated tab, not fetched from the article.
+Real publishers, one open-access page load each:
+
+| publisher | headless | headed (Xvfb, no human) |
+|---|---|---|
+| SNMMI (`jnm.snmjournals.org`) | page OK; in-page fetch of `citation_pdf_url` → 200, `%PDF`, 51 KB | — |
+| T&F | Cloudflare "Just a moment…" | article passes; PDF and SI URLs → 403 challenge, by fetch *and* navigation |
+| ACS, RSC, Elsevier | Cloudflare challenge | Cloudflare challenge (interactive) |
+
+Bot walls are the normal case and they gate the PDF and SI paths
+separately from the article page. A human solving the challenge in the
+window is part of the "one human action". Every captured body therefore
+needs a magic-byte check, and an HTML challenge page must come back as
+"finish the check in the window", never filed as an artefact.
+
+**#255 Q3 — SWITCH edu-ID in a fresh pipe-launched profile.** Not
+answered: it needs a human in a visible browser, and vm-dev has none. The
+probe's `sso` mode is the protocol (README). The page loads above already
+show that bot-challenge hosts (`challenges.cloudflare.com`) must be on the
+navigation allowlist, or the human cannot pass the wall at all.
+
+### The finding that touches §5's wording
+
+**`Fetch.requestPaused` carries the `Cookie` request header.** Every
+intercepted request to a host with a session puts that session's cookie on
+the pipe (26 frames in one run, all `request.headers.Cookie`). scitadel
+never *asks* for cookies (`Network.getCookies`, `Storage.getCookies` and
+`Network.getAllCookies` stay unused and linted out), but with `Fetch`
+interception the values do transit scitadel's memory. §5's "cookies stay in
+the browser" holds for storage and output, not for the pipe.
+
+**An alternative that keeps them off the pipe.** Chrome's launch-time
+`--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE <host>, …"` blocked every
+escape route above (including IP literals, which the rules also match)
+while in-page fetch kept working; the control run without the rules let
+all of them through. Nothing is intercepted, so no cookie crosses the
+pipe. The costs: the list is fixed per browser launch (the union of all
+configured publishers, their IdP/WAYF and challenge hosts), it is per host
+and not per origin, and it must not be combined with a proxy, where name
+resolution moves to the proxy. Neither mechanism stops a DNS-rebinding
+publisher host from resolving into RFC 1918; Chrome's Private Network
+Access is the only guard there.
+
+### Rulings needed
+
+- **R1 — transport.** Proposed: our own pipe transport over
+  `chromiumoxide_cdp` types, in place of the `chromiumoxide` crate. "Written
+  in Rust with `chromiumoxide`" then means its protocol types, not its
+  browser handler. `get_cookies` is linted out by disallowing the cookie
+  commands' parameter types workspace-wide.
+- **R2 — allowlist mechanism.**
+  (a) as written: `Fetch.enable` on every target, attached in the order
+  above. Cookie headers transit the pipe, are dropped at parse (the typed
+  event has no header field) and are never stored, logged or returned.
+  (b) `--host-resolver-rules` as the enforcing layer, with no `Fetch`
+  interception at all, and capture by in-page `fetch` only (cross-origin
+  PDFs from the tab that shows them). Cookies never cross the pipe.
+  (c) both: resolver rules as the outer wall, plus `Fetch` for per-work
+  narrowing and for Response-stage capture.
+  Recommended: (c) without Response-stage capture. The resolver wall covers
+  everything Chrome starts before an attach can land, and `Fetch` stays the
+  enforcement the acceptance test names.
+
+### Smaller things S4 must handle
+
+- Over a pipe, a Chrome that dies at startup (an over-long profile path:
+  `SingletonSocket` hits the 108-byte Unix limit) only times out. S4 must
+  watch the child and report its stderr.
+- `--enable-automation` is not passed, so the human does not see the
+  "controlled by automated software" bar. Nothing else about the browser
+  is altered: no stealth patches, no user-agent changes.
+- Large SI (≫ 10 MiB) should be read in chunks through a `ReadableStream`
+  reader, not as one base64 string.

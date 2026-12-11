@@ -53,6 +53,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     comma/pipe/bang/quote sanitiser, the DOI hit / URL-prefixed / 404
     / 500 / malformed paths. Plus nine new unit tests for
     `SearchField` parsing / defaulting and `title_filter_value`.
+- **Tier-4 browser spike: findings and a re-runnable probe**
+  ([#255](https://github.com/vig-os/scitadel/issues/255)). ADR-007 gains
+  a proposed 2026-12-11 amendment. `chromiumoxide` 0.9.1 has no
+  `--remote-debugging-pipe` transport. Its handler also resumes popups
+  and service workers before an allowlist can attach, and that was
+  measured, not inferred: they reached a non-publisher origin. A small pipe
+  transport over `chromiumoxide_cdp` types, attaching with
+  `waitForDebuggerOnStart`, blocked all ten escape routes tested.
+  `Fetch.requestPaused` carries the `Cookie` header, and
+  `--host-resolver-rules` is an allowlist that keeps cookies off the pipe;
+  the amendment puts both to the maintainer as rulings R1 and R2 before S4.
+  The probe lives in `spikes/255-browser-probe/`, its own Cargo workspace,
+  never built or published with scitadel.
 
 ### Changed
 
