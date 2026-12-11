@@ -281,6 +281,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     Handle call never happens.
     `verify_url_matches_doi_bucket_refuses_when_no_target_resolved`
     pins the fail-closed arm.
+  - **Table extractor memory is bounded.** `html_tables` previously
+    cloned each cell into every slot it spanned, which turned a
+    `rowspan=1000 colspan=1000` cell with 1 KB of text into ~1 GB.
+    The on-disk schema is now compact: `ExtractedTable.cells` holds
+    each declared cell once and `ExtractedTable.grid` is a 2D array
+    of indices into it. A new `MAX_TOTAL_TEXT_BYTES` (32 MiB) byte
+    budget bounds the total extracted text per run, independent of
+    the existing `MAX_TOTAL_CELLS` slot budget, so a single hostile
+    `<td>` cannot blow memory even at `colspan=1`. Pins:
+    `a_1000x1000_span_with_1kb_text_completes_with_bounded_memory`
+    (asserts JSON size / slot < 50 B — the duplicative shape ran
+    ~1 KB / slot), and `massive_oversized_text_does_not_balloon_memory`
+    (truncates a 100 MB `<td>` via the byte budget).
   - **Test-only switches are feature-gated.** The three
     `BrowserSessionConfig.test_only_*` fields and the
     `last_denied_urls` / `last_chrome_pid` / `set_handle_api_base_

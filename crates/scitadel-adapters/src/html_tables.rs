@@ -53,8 +53,16 @@ use serde::{Deserialize, Serialize};
 /// One extracted table, ready to be serialised into an `artefacts.sha256`-
 /// addressed JSON blob.
 ///
-/// The JSON shape is this struct's `Serialize`, so a downstream consumer reads
-/// from the stored blob and lands at the same fields.
+/// The JSON shape is this struct's `Serialize`. A **compact** representation
+/// (round-5 blocker 3): the declared cells are stored once in
+/// [`Self::cells`], and the placement grid is a 2D array of indices into
+/// that vec. A `rowspan=N colspan=M` cell therefore occupies `N × M` slots
+/// in the grid but costs one `ExtractedCell` + `N × M` indices in memory.
+/// Previously each slot held a full clone of the cell, which turned a
+/// `rowspan=1000 colspan=1000` cell with 1 KB of text into ~1 GB.
+///
+/// Consumers that want `(row, col) -> cell` go through
+/// [`Self::cell_at`] / [`Self::expanded_rows`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedTable {
     /// The table's stable locator, for `artefacts.locator`. See module docs.
@@ -65,18 +73,51 @@ pub struct ExtractedTable {
     /// The caption text, or `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
-    /// The rows of the table, header rows first if the table had a `<thead>`,
-    /// then body rows (in document order).
-    pub rows: Vec<Vec<ExtractedCell>>,
+    /// Declared cells, one per `<th>`/`<td>` the HTML emitted, in
+    /// document order.
+    pub cells: Vec<ExtractedCell>,
+    /// Row-major placement grid. `grid[r][c]` is `Some(i)` where the
+    /// cell at that slot is `cells[i]`, or `None` for an empty slot. A
+    /// spanning cell has the same `i` at every slot it covers.
+    pub grid: Vec<Vec<Option<u32>>>,
     /// Footnotes under the table, as plain text — `<tfoot>` cells, flattened
     /// one entry per cell, plus `<table>`-adjacent `<small>`/`<aside>` the
     /// publisher put there.
     pub footnotes: Vec<String>,
-    /// `true` when the extractor hit the [`MAX_TOTAL_CELLS`] cap and
-    /// stopped placing cells. Visible to the UI so a truncation reads
-    /// as data loss rather than a silently short table.
+    /// `true` when the extractor hit the [`MAX_TOTAL_CELLS`] or total-text
+    /// byte budget and stopped placing cells. Visible to the UI so a
+    /// truncation reads as data loss rather than a silently short table.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
+}
+
+impl ExtractedTable {
+    /// Cell at `(row, col)`, or `None` if the slot is empty or out of range.
+    pub fn cell_at(&self, row: usize, col: usize) -> Option<&ExtractedCell> {
+        let r = self.grid.get(row)?;
+        let i = (*r.get(col)?)?;
+        self.cells.get(i as usize)
+    }
+
+    /// Expand the grid into `(row -> cells)`, skipping empty slots.
+    /// O(sum of row lengths). Allocates fresh references, not clones.
+    #[must_use]
+    pub fn expanded_rows(&self) -> Vec<Vec<&ExtractedCell>> {
+        self.grid
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .filter_map(|opt| opt.and_then(|i| self.cells.get(i as usize)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Number of rows in the grid.
+    #[must_use]
+    pub fn row_count(&self) -> usize {
+        self.grid.len()
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -121,8 +162,8 @@ pub fn extract_tables(html: &str) -> Vec<ExtractedTable> {
     let doc = Html::parse_document(html);
     let mut out = Vec::new();
     // Shared across the run so a page of a thousand tiny tables cannot
-    // sum past [`MAX_TOTAL_CELLS`] either.
-    let mut budget = CellBudget::new(MAX_TOTAL_CELLS);
+    // sum past [`MAX_TOTAL_CELLS`] or [`MAX_TOTAL_TEXT_BYTES`] either.
+    let mut budget = CellBudget::new(MAX_TOTAL_CELLS, MAX_TOTAL_TEXT_BYTES);
     for (ix, table) in doc.select(table_sel()).enumerate() {
         if let Some(t) = extract_one(table, ix + 1, &mut budget) {
             out.push(t);
@@ -142,8 +183,8 @@ fn extract_one(
 ) -> Option<ExtractedTable> {
     let caption = caption_text(table);
     let label = caption.as_deref().and_then(table_label);
-    let (rows, footnotes, truncated) = collect_rows(table, budget);
-    if rows.iter().all(Vec::is_empty) {
+    let (cells, grid, footnotes, truncated) = collect_rows(table, budget);
+    if cells.is_empty() {
         return None;
     }
 
@@ -160,36 +201,53 @@ fn extract_one(
         locator,
         label,
         caption,
-        rows,
+        cells,
+        grid,
         footnotes,
         truncated,
     })
 }
 
-/// Tracks how many occupancy-grid cells the current run is allowed to
-/// allocate before the extractor stops placing further cells and marks the
-/// table truncated. Shared across every table in one `extract_tables` run.
+/// Tracks how many occupancy-grid slots (each `u32` index) the current
+/// run is allowed to allocate, plus a byte budget for the total extracted
+/// cell text. Shared across every table in one `extract_tables` run.
+///
+/// The slot budget bounds the `grid: Vec<Vec<Option<u32>>>` size; the
+/// byte budget bounds the `cells: Vec<ExtractedCell>` content so a single
+/// cell with hostile-sized text cannot blow the extractor's memory
+/// regardless of how large its declared span is.
 pub(crate) struct CellBudget {
-    remaining: usize,
+    slots_remaining: usize,
+    bytes_remaining: usize,
 }
 
 impl CellBudget {
-    fn new(cap: usize) -> Self {
-        Self { remaining: cap }
+    fn new(slot_cap: usize, byte_cap: usize) -> Self {
+        Self {
+            slots_remaining: slot_cap,
+            bytes_remaining: byte_cap,
+        }
     }
-    /// Try to charge `n` cells. Returns true if the whole amount fits,
-    /// false if the budget would be exceeded (nothing is charged in that
-    /// case; the caller should set `truncated=true` and bail).
-    fn charge(&mut self, n: usize) -> bool {
-        if self.remaining >= n {
-            self.remaining -= n;
+    /// Try to charge `n` slots. Returns `true` if the whole amount fits.
+    fn charge_slots(&mut self, n: usize) -> bool {
+        if self.slots_remaining >= n {
+            self.slots_remaining -= n;
+            true
+        } else {
+            false
+        }
+    }
+    /// Try to charge `n` bytes of cell text.
+    fn charge_bytes(&mut self, n: usize) -> bool {
+        if self.bytes_remaining >= n {
+            self.bytes_remaining -= n;
             true
         } else {
             false
         }
     }
     fn exhausted(&self) -> bool {
-        self.remaining == 0
+        self.slots_remaining == 0 || self.bytes_remaining == 0
     }
 }
 
@@ -293,8 +351,9 @@ fn normalise_locator(s: &str) -> String {
 fn collect_rows(
     table: ElementRef<'_>,
     budget: &mut CellBudget,
-) -> (Vec<Vec<ExtractedCell>>, Vec<String>, bool) {
+) -> (Vec<ExtractedCell>, Vec<Vec<Option<u32>>>, Vec<String>, bool) {
     let mut grid = OccupancyGrid::new();
+    let mut cells: Vec<ExtractedCell> = Vec::new();
     let mut footnotes: Vec<String> = Vec::new();
     let mut truncated = false;
 
@@ -331,8 +390,16 @@ fn collect_rows(
             for cell in direct_cells(tr) {
                 let t = text_of_cell(cell);
                 if !t.is_empty() {
+                    // Charge footnote text against the same byte budget.
+                    if !budget.charge_bytes(t.len()) {
+                        truncated = true;
+                        break;
+                    }
                     footnotes.push(t);
                 }
+            }
+            if truncated {
+                break;
             }
             continue;
         }
@@ -340,27 +407,37 @@ fn collect_rows(
         grid.open_row();
         for cell_elem in direct_cells(tr) {
             let cell = read_cell(cell_elem);
-            // Charge the budget for the cells this placement would allocate.
-            // The occupancy grid may also clamp `rowspan` to the rows that
-            // actually exist — this is a pessimistic pre-charge against the
-            // declared span, which is the safer direction (never allocate
-            // then overflow). An over-sized span exhausts the budget and
-            // the table reports truncated.
-            let r = cell.rowspan.max(1) as usize;
-            let c = cell.colspan.max(1) as usize;
-            let want = r.saturating_mul(c);
-            if !budget.charge(want) {
+            // Byte budget: charge for the one copy of the cell text that
+            // gets stored. A single oversized `<td>` can't escape the
+            // extractor's total text limit even if its span is 1×1.
+            if !budget.charge_bytes(cell.text.len()) {
                 truncated = true;
                 break;
             }
-            grid.place(cell);
+            // Slot budget: charge for the Option<u32> slots this cell
+            // would occupy. `rowspan=1000 colspan=1000` charges ~1M
+            // slots of 5 bytes each, not 1M × text-bytes.
+            let r = cell.rowspan.max(1) as usize;
+            let c = cell.colspan.max(1) as usize;
+            let want = r.saturating_mul(c);
+            if !budget.charge_slots(want) {
+                truncated = true;
+                break;
+            }
+            let idx = u32::try_from(cells.len()).unwrap_or(u32::MAX - 1);
+            cells.push(cell);
+            // The grid never needs more rows than `max_opened + rowspan`,
+            // but we also clamp rowspan to the remaining declared rows
+            // below so phantom rows don't appear past the final `<tr>`.
+            grid.place(idx, r, c);
         }
         if truncated {
             break;
         }
     }
 
-    (grid.finish(), footnotes, truncated)
+    let grid_rows = grid.finish(&cells);
+    (cells, grid_rows, footnotes, truncated)
 }
 
 /// Direct `<tr>` children of a section element (does not descend into nested
@@ -384,22 +461,18 @@ fn direct_cells(row: ElementRef<'_>) -> Vec<ElementRef<'_>> {
         .collect()
 }
 
-/// An HTML-5-style table occupancy grid.
+/// An HTML-5-style table occupancy grid, keyed by cell **index** (into a
+/// `cells: Vec<ExtractedCell>` owned by the caller).
 ///
 /// Every placed cell occupies its `rowspan x colspan` rectangle in the grid.
 /// A new cell on a row scans from the leftmost unoccupied cell; carries
 /// from previous rows block that scan automatically because they have
-/// already filled the grid when the carrying cell was placed.
+/// already filled the grid when the carrying cell was placed. The cells
+/// themselves live outside the grid (cell text is stored once, no matter
+/// how many slots the cell spans) — round-5 blocker 3.
 struct OccupancyGrid {
-    rows: Vec<Vec<Option<ExtractedCell>>>,
-    /// The index of the row currently being populated. `None` before the
-    /// first `<tr>` was opened. A `rowspan` on an earlier row may have
-    /// pre-allocated the row at `current + 1` already, so `open_row`
-    /// never pushes a *new* row if one is waiting at `current + 1`.
+    rows: Vec<Vec<Option<u32>>>,
     current: Option<usize>,
-    /// The highest row index `open_row` has reached. `finish()` trims any
-    /// extra rows that were allocated by a `rowspan` past the last `<tr>`
-    /// — that prevents phantom rows below a `rowspan=50` on the last row.
     max_opened: Option<usize>,
 }
 
@@ -421,10 +494,8 @@ impl OccupancyGrid {
         self.max_opened = Some(self.max_opened.map_or(next, |m| m.max(next)));
     }
 
-    fn place(&mut self, cell: ExtractedCell) {
+    fn place(&mut self, idx: u32, rowspan: usize, colspan: usize) {
         let current = self.current.expect("place called before open_row");
-        let rowspan = cell.rowspan.max(1) as usize;
-        let colspan = cell.colspan.max(1) as usize;
         let col = self.find_free_slot(current, rowspan, colspan);
         for r in current..current + rowspan {
             while self.rows.len() <= r {
@@ -435,7 +506,7 @@ impl OccupancyGrid {
             }
             #[allow(clippy::needless_range_loop)]
             for c in col..col + colspan {
-                self.rows[r][c] = Some(cell.clone());
+                self.rows[r][c] = Some(idx);
             }
         }
     }
@@ -443,25 +514,20 @@ impl OccupancyGrid {
     fn find_free_slot(&mut self, current: usize, rowspan: usize, colspan: usize) -> usize {
         let mut col = 0usize;
         loop {
-            // Skip columns already occupied by a carry on the current row.
             {
                 let row = &self.rows[current];
                 while col < row.len() && row[col].is_some() {
                     col += 1;
                 }
             }
-            // Check `colspan` columns are free on every row in the span.
             let mut ok = true;
             'spanrows: for r in current..current + rowspan {
                 if r >= self.rows.len() {
-                    // A future row is empty, which is fine.
                     continue;
                 }
                 for c in col..col + colspan {
                     if c < self.rows[r].len() && self.rows[r][c].is_some() {
                         ok = false;
-                        // Jump past the obstruction on the current row so
-                        // we don't re-scan the same occupied range.
                         col = c + 1;
                         break 'spanrows;
                     }
@@ -473,33 +539,25 @@ impl OccupancyGrid {
         }
     }
 
-    fn finish(self) -> Vec<Vec<ExtractedCell>> {
-        // Clamp to the rows that were actually opened — a rowspan past
-        // the last `<tr>` leaves the grid with pre-allocated placeholder
-        // rows past that boundary, and dropping them here gives the spec
-        // answer (no phantom rows beyond the end of the table section).
+    /// Clamp to the rows that were actually opened — a rowspan past the
+    /// last `<tr>` leaves the grid with pre-allocated placeholder rows
+    /// past that boundary; drop them so there are no phantom rows.
+    /// Rows that are entirely `None` after the clamp are also dropped,
+    /// matching the earlier contract.
+    fn finish(self, cells: &[ExtractedCell]) -> Vec<Vec<Option<u32>>> {
         let max = self.max_opened;
         self.rows
             .into_iter()
             .enumerate()
             .take_while(|(ix, _)| max.is_none_or(|m| *ix <= m))
             .map(|(_, r)| r)
-            .filter_map(|row| {
-                // Turn Option<ExtractedCell> into ExtractedCell, filling
-                // phantom cells with a placeholder so a sparse row stays
-                // contiguous for readers that index by column.
-                let out: Vec<ExtractedCell> = row
-                    .into_iter()
-                    .map(|c| c.unwrap_or_else(ExtractedCell::placeholder))
-                    .collect();
-                // A row that is entirely placeholders (e.g. `<tr></tr>`
-                // or a row entirely swallowed by span carries) is dropped,
-                // matching the earlier contract.
-                if out.iter().all(|c| c.text.is_empty() && !c.th) {
-                    None
-                } else {
-                    Some(out)
-                }
+            .filter(|row| {
+                row.iter().any(|slot| match *slot {
+                    None => false,
+                    Some(i) => cells
+                        .get(i as usize)
+                        .is_some_and(|c| !c.text.is_empty() || c.th),
+                })
             })
             .collect()
     }
@@ -579,6 +637,13 @@ const MAX_ROWSPAN: u32 = 65_534;
 /// table always fits.
 const MAX_TOTAL_CELLS: usize = 1_000_000;
 
+/// A hard ceiling on the total text bytes extracted across every table
+/// in one run. Prevents a single `<td>` of hostile size from exhausting
+/// memory regardless of its declared span (round-5 blocker 3). 32 MiB
+/// easily covers the largest paper tables observed in practice; a
+/// publisher delivering more than that per page is outside scope.
+const MAX_TOTAL_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
 fn read_cell(cell: ElementRef<'_>) -> ExtractedCell {
     let name = cell.value().name();
     let th = name == "th";
@@ -606,17 +671,6 @@ fn read_cell(cell: ElementRef<'_>) -> ExtractedCell {
         th,
         rowspan,
         colspan,
-    }
-}
-
-impl ExtractedCell {
-    fn placeholder() -> Self {
-        Self {
-            text: String::new(),
-            th: false,
-            rowspan: 1,
-            colspan: 1,
-        }
     }
 }
 
@@ -684,10 +738,10 @@ mod tests {
         assert_eq!(t.locator, "t1");
         assert_eq!(t.label.as_deref(), Some("Table 1"));
         assert_eq!(t.caption.as_deref(), Some("Table 1. Things"));
-        assert_eq!(t.rows.len(), 2);
-        assert_eq!(t.rows[0].len(), 3);
-        assert!(t.rows[0][0].th);
-        assert_eq!(t.rows[1][2].text, "3");
+        assert_eq!(t.row_count(), 2);
+        assert_eq!(t.grid[0].len(), 3);
+        assert!(t.cell_at(0, 0).unwrap().th);
+        assert_eq!(t.cell_at(1, 2).unwrap().text, "3");
     }
 
     #[test]
@@ -702,14 +756,20 @@ mod tests {
         assert_eq!(out.len(), 1);
         let t = &out[0];
         // First row is "H,H" (expanded), second is "L,a", third is "L,b" (carry).
-        assert_eq!(t.rows[0][0].text, "H");
-        assert_eq!(t.rows[0][1].text, "H");
-        assert_eq!(t.rows[0][0].colspan, 2);
-        assert_eq!(t.rows[1][0].text, "L");
-        assert_eq!(t.rows[2][0].text, "L");
-        assert_eq!(t.rows[1][0].rowspan, 2);
-        assert_eq!(t.rows[1][1].text, "a");
-        assert_eq!(t.rows[2][1].text, "b");
+        assert_eq!(t.cell_at(0, 0).unwrap().text, "H");
+        assert_eq!(t.cell_at(0, 1).unwrap().text, "H");
+        assert_eq!(t.cell_at(0, 0).unwrap().colspan, 2);
+        assert_eq!(t.cell_at(1, 0).unwrap().text, "L");
+        assert_eq!(t.cell_at(2, 0).unwrap().text, "L");
+        assert_eq!(t.cell_at(1, 0).unwrap().rowspan, 2);
+        assert_eq!(t.cell_at(1, 1).unwrap().text, "a");
+        assert_eq!(t.cell_at(2, 1).unwrap().text, "b");
+        // Shared-cell invariant: the `L` cell appears once in `cells`.
+        let l_count = t.cells.iter().filter(|c| c.text == "L").count();
+        assert_eq!(
+            l_count, 1,
+            "spanning cell text must be stored once (got {l_count})"
+        );
     }
 
     #[test]
@@ -719,7 +779,7 @@ mod tests {
              <tfoot><tr><td>note one</td><td>note two</td></tr></tfoot></table>",
         );
         let t = &out[0];
-        assert_eq!(t.rows.len(), 1, "only the body row is a row");
+        assert_eq!(t.row_count(), 1, "only the body row is a row");
         assert_eq!(t.footnotes, vec!["note one", "note two"]);
     }
 
@@ -742,7 +802,7 @@ mod tests {
     #[test]
     fn whitespace_in_cell_text_is_collapsed() {
         let out = extract_tables("<table><tr><td>  hello   world\n</td></tr></table>");
-        assert_eq!(out[0].rows[0][0].text, "hello world");
+        assert_eq!(out[0].cell_at(0, 0).unwrap().text, "hello world");
     }
 
     #[test]
@@ -775,8 +835,6 @@ mod tests {
     fn rowspan_on_the_right_lands_in_the_correct_column_on_the_next_row() {
         // Regression for #256 blocker 6: the earlier carry algorithm placed
         // `R` at column 0 on row 2 rather than column 1.
-        // `<tr><td>a</td><td rowspan=2>R</td></tr><tr><td>b</td></tr>`
-        // Expected rows: ["a","R"], ["b","R"].
         let out = extract_tables(
             "<table>\
              <tr><td>a</td><td rowspan=\"2\">R</td></tr>\
@@ -784,67 +842,55 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         let t = &out[0];
-        assert_eq!(t.rows.len(), 2, "expected 2 rows");
-        assert_eq!(t.rows[0].len(), 2);
-        assert_eq!(t.rows[0][0].text, "a");
-        assert_eq!(t.rows[0][1].text, "R");
-        assert_eq!(t.rows[1].len(), 2, "row 2 should have both columns");
-        assert_eq!(
-            t.rows[1][0].text, "b",
-            "the new row's first cell goes in column 0"
-        );
-        assert_eq!(
-            t.rows[1][1].text, "R",
-            "the carried rowspan=2 cell stays in column 1 on row 2"
-        );
+        assert_eq!(t.row_count(), 2, "expected 2 rows");
+        assert_eq!(t.grid[0].len(), 2);
+        assert_eq!(t.cell_at(0, 0).unwrap().text, "a");
+        assert_eq!(t.cell_at(0, 1).unwrap().text, "R");
+        assert_eq!(t.grid[1].len(), 2, "row 2 should have both columns");
+        assert_eq!(t.cell_at(1, 0).unwrap().text, "b");
+        assert_eq!(t.cell_at(1, 1).unwrap().text, "R");
     }
 
     #[test]
     fn rowspan_plus_colspan_fills_the_rectangle_without_phantom_cells() {
-        // A cell with rowspan=2 colspan=2 claims a 2x2 block. The next row
-        // must see those two columns as occupied.
         let out = extract_tables(
             "<table>\
              <tr><td rowspan=\"2\" colspan=\"2\">R</td><td>a</td></tr>\
              <tr><td>b</td></tr></table>",
         );
         let t = &out[0];
-        assert_eq!(t.rows.len(), 2);
-        assert_eq!(t.rows[0][0].text, "R");
-        assert_eq!(t.rows[0][1].text, "R");
-        assert_eq!(t.rows[0][2].text, "a");
+        assert_eq!(t.row_count(), 2);
+        assert_eq!(t.cell_at(0, 0).unwrap().text, "R");
+        assert_eq!(t.cell_at(0, 1).unwrap().text, "R");
+        assert_eq!(t.cell_at(0, 2).unwrap().text, "a");
         // Row 2: positions (0,1) are the carry, (2) is new `b`.
-        assert_eq!(t.rows[1][0].text, "R");
-        assert_eq!(t.rows[1][1].text, "R");
-        assert_eq!(t.rows[1][2].text, "b");
-        assert_eq!(
-            t.rows[1].len(),
-            3,
-            "no phantom cells past the last populated column: {:?}",
-            t.rows[1]
-        );
+        assert_eq!(t.cell_at(1, 0).unwrap().text, "R");
+        assert_eq!(t.cell_at(1, 1).unwrap().text, "R");
+        assert_eq!(t.cell_at(1, 2).unwrap().text, "b");
+        assert_eq!(t.grid[1].len(), 3, "no phantom cells past column 2");
+        // R cell stored once despite spanning four slots.
+        let r_count = t.cells.iter().filter(|c| c.text == "R").count();
+        assert_eq!(r_count, 1);
     }
 
     #[test]
     fn implicit_close_td_like_td_a_td_b_is_two_cells() {
-        // Parser-level: HTML lets you drop </td> before the next <td>.
         let out = extract_tables("<table><tr><td>a<td>b</tr></table>");
         let t = &out[0];
-        assert_eq!(t.rows[0].len(), 2);
-        assert_eq!(t.rows[0][0].text, "a");
-        assert_eq!(t.rows[0][1].text, "b");
+        assert_eq!(t.grid[0].len(), 2);
+        assert_eq!(t.cell_at(0, 0).unwrap().text, "a");
+        assert_eq!(t.cell_at(0, 1).unwrap().text, "b");
     }
 
     #[test]
     fn th_in_the_body_is_marked() {
         let out = extract_tables("<table><tr><th>H</th><td>x</td></tr></table>");
-        assert!(out[0].rows[0][0].th);
-        assert!(!out[0].rows[0][1].th);
+        assert!(out[0].cell_at(0, 0).unwrap().th);
+        assert!(!out[0].cell_at(0, 1).unwrap().th);
     }
 
     #[test]
     fn ragged_rows_are_kept_at_their_own_width() {
-        // Three rows, each a different width.
         let out = extract_tables(
             "<table>\
              <tr><td>a</td><td>b</td><td>c</td></tr>\
@@ -852,29 +898,25 @@ mod tests {
              <tr><td>e</td><td>f</td></tr></table>",
         );
         let t = &out[0];
-        assert_eq!(t.rows.len(), 3);
-        assert_eq!(t.rows[0].len(), 3);
-        assert_eq!(t.rows[1].len(), 1);
-        assert_eq!(t.rows[2].len(), 2);
+        assert_eq!(t.row_count(), 3);
+        assert_eq!(t.grid[0].len(), 3);
+        assert_eq!(t.grid[1].len(), 1);
+        assert_eq!(t.grid[2].len(), 2);
     }
 
     #[test]
     fn a_nested_table_does_not_add_rows_to_the_outer_one() {
-        // The inner table's text appears in the outer cell as a leaf.
         let out = extract_tables(
             "<table id=\"outer\">\
              <tr><td>outer A<table><tr><td>inner</td></tr></table></td><td>outer B</td></tr>\
              </table>",
         );
-        // Two tables are present (outer plus inner); the key invariant is
-        // that the outer table doesn't pull the inner table's row into
-        // its own grid.
         assert!(out.iter().any(|t| t.locator == "outer"));
         let outer = out.iter().find(|t| t.locator == "outer").unwrap();
-        assert_eq!(outer.rows.len(), 1, "outer should be one row");
-        assert_eq!(outer.rows[0].len(), 2, "outer should be two columns");
-        assert!(outer.rows[0][0].text.starts_with("outer A"));
-        assert_eq!(outer.rows[0][1].text, "outer B");
+        assert_eq!(outer.row_count(), 1, "outer should be one row");
+        assert_eq!(outer.grid[0].len(), 2, "outer should be two columns");
+        assert!(outer.cell_at(0, 0).unwrap().text.starts_with("outer A"));
+        assert_eq!(outer.cell_at(0, 1).unwrap().text, "outer B");
     }
 
     #[test]
@@ -903,28 +945,18 @@ mod tests {
 
     #[test]
     fn rowspan_past_the_last_row_does_not_leave_phantom_rows() {
-        // Blocker 6: a `rowspan=50` on the LAST row of the table used to
-        // push the grid out to 50 rows of placeholders. Fix: ending the
-        // table drops rows that are entirely placeholders, so the output
-        // has only the real one.
         let html = "<table><tr><td>a</td></tr><tr><td rowspan=\"50\">R</td></tr></table>";
         let out = extract_tables(html);
         let t = &out[0];
-        // Two real rows (the "a" row and the "R" row). The 48 phantom
-        // rows get dropped by OccupancyGrid::finish because every cell
-        // there is a placeholder.
         assert!(
-            t.rows.len() <= 2,
-            "phantom rows: got {} rows: {:?}",
-            t.rows.len(),
-            t.rows
+            t.row_count() <= 2,
+            "phantom rows: got {} rows",
+            t.row_count()
         );
     }
 
     #[test]
     fn ten_thousand_tiny_tables_fit_inside_the_budget() {
-        // A page of 10k 1-cell tables sums to 10k cells — comfortably
-        // inside MAX_TOTAL_CELLS. The budget must not truncate.
         let mut html = String::new();
         for _ in 0..10_000 {
             html.push_str("<table><tr><td>x</td></tr></table>");
@@ -936,14 +968,82 @@ mod tests {
 
     #[test]
     fn spec_rowspan_two_cell_case_from_the_brief_is_handled() {
-        // The exact case the brief named:
-        // `<tr><td>a<td rowspan=2>R</tr><tr><td>b</tr>` → row 2 = ["b","R"].
         let out = extract_tables("<table><tr><td>a<td rowspan=\"2\">R</tr><tr><td>b</tr></table>");
         let t = &out[0];
-        assert_eq!(t.rows.len(), 2);
-        assert_eq!(t.rows[0][0].text, "a");
-        assert_eq!(t.rows[0][1].text, "R");
-        assert_eq!(t.rows[1][0].text, "b");
-        assert_eq!(t.rows[1][1].text, "R");
+        assert_eq!(t.row_count(), 2);
+        assert_eq!(t.cell_at(0, 0).unwrap().text, "a");
+        assert_eq!(t.cell_at(0, 1).unwrap().text, "R");
+        assert_eq!(t.cell_at(1, 0).unwrap().text, "b");
+        assert_eq!(t.cell_at(1, 1).unwrap().text, "R");
+    }
+
+    #[test]
+    fn a_1000x1000_span_with_1kb_text_completes_with_bounded_memory() {
+        // Round-5 blocker 3: a `rowspan=1000 colspan=1000` cell with 1 KB
+        // of text used to allocate 1 M cells × 1 KB = ~1 GB. With the
+        // compact grid the cell text is stored once; the grid itself is
+        // 1 M × `Option<u32>` ≈ 5 MB. JSON output measures the same.
+        //
+        // The HTML opens 1000 `<tr>` rows so the rowspan=1000 cell's
+        // span actually reaches to row 999 without being trimmed as
+        // a phantom-row placement past the last opened `<tr>`.
+        use std::fmt::Write as _;
+        use std::time::Instant;
+        let big = "x".repeat(1024);
+        let mut html = String::from("<table>");
+        let _ = write!(
+            html,
+            "<tr><td rowspan=\"1000\" colspan=\"1000\">{big}</td></tr>"
+        );
+        for _ in 0..999 {
+            html.push_str("<tr></tr>");
+        }
+        html.push_str("</table>");
+        let start = Instant::now();
+        let out = extract_tables(&html);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "1000x1000 took {:?}",
+            start.elapsed()
+        );
+        let t = out.first().expect("table was produced");
+        // The declared cell text is stored exactly once in `cells`.
+        assert_eq!(t.cells.len(), 1);
+        assert_eq!(t.cells[0].text.len(), 1024);
+        assert_eq!(t.row_count(), 1000);
+        let slot_count: usize = t
+            .grid
+            .iter()
+            .map(|r| r.iter().filter(|s| s.is_some()).count())
+            .sum();
+        assert_eq!(slot_count, 1_000_000);
+        // JSON size is O(slots * sizeof(index)) plus O(cells * text),
+        // not O(slots * text). Duplicative shape would have produced
+        // ~1 GB; the compact shape stays well under 50 B / slot.
+        let json = serde_json::to_vec(t).expect("serialises");
+        let ratio = json.len() as f64 / slot_count as f64;
+        assert!(
+            ratio < 50.0,
+            "JSON / slot ratio {ratio:.2} suggests text is being duplicated per slot"
+        );
+    }
+
+    #[test]
+    fn massive_oversized_text_does_not_balloon_memory() {
+        // A `<td>` with a 100 MB text body must truncate by the byte
+        // budget rather than allocate. 100 MB is well over
+        // MAX_TOTAL_TEXT_BYTES; the cell is refused and the table is
+        // marked truncated.
+        let big = "y".repeat(100 * 1024 * 1024);
+        let html = format!("<table><tr><td>{big}</td></tr></table>");
+        let out = extract_tables(&html);
+        if let Some(t) = out.first() {
+            assert!(
+                t.truncated,
+                "an oversized body must truncate rather than extract"
+            );
+        }
+        // Either the table is produced-and-truncated, or dropped entirely;
+        // the extractor must have returned.
     }
 }
