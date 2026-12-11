@@ -333,6 +333,7 @@ fn plan_legacy_artefact(
         license_content_version: None,
         license_start: None,
         license_source: None,
+        auth_context: None,
         imported_from: Some(absolute.to_string_lossy().into_owned()),
         retrieved_at: retrieved_at(row, now),
         blob,

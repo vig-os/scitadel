@@ -20,6 +20,22 @@ readme = "../../README.md"
 # emptying the gated file fails the default suite.
 contract-tests = []
 
+# ADR-007 §5 and #256: tier-4 one-click "save what I opened" in a
+# dedicated Chrome profile launched over `--remote-debugging-pipe`. Off
+# by default; nothing in this workspace fetches through a browser unless
+# this feature is enabled and a human invokes `scitadel acquire browser`.
+browser-session = ["dep:chromiumoxide_cdp", "dep:chromiumoxide_types", "dep:base64"]
+
+# Round-5 blocker 5: integration-test hooks that would subvert S4's
+# safety if reachable from production — overriding the Handle API
+# endpoint, disabling the allowlist wall, forcing a failure after
+# launch. Gated behind a cargo feature that no production crate turns
+# on (the CLI crate's `browser-session` does NOT enable it), so the
+# fields and setters simply do not exist in a shipped binary. The
+# real-Chrome acceptance tests set `required-features =
+# ["browser-session", "browser-session-test-hooks"]`.
+browser-session-test-hooks = ["browser-session"]
+
 [dependencies]
 scitadel-core = { path = "../scitadel-core", version = "0.8.0" } # x-release-please-version
 scitadel-db = { path = "../scitadel-db", version = "0.8.0" } # x-release-please-version # ADR-007 §1: artefact + blob writes for the flat-layout importer and the download chain's dual-write
@@ -36,12 +52,25 @@ strsim = { workspace = true } # ADR-007 §3: the identity matcher's title simila
 thiserror = { workspace = true }
 tracing = { workspace = true }
 unicode-normalization = { workspace = true } # ADR-007 §3: diacritic-insensitive title matching. Already in Cargo.lock at 0.1.25 (transitively, via idna), so this adds a dependency edge and no new package
+scraper = { workspace = true } # #256 (S4): HTML table extractor. Already a transitive workspace dep via scitadel-mcp, so this adds a dependency edge and no new package.
+sha2 = { workspace = true } # #256 (S4): the browser-session route's blob store needs sha256 digests; already in the workspace graph via scitadel-db.
+
+# ADR-007 §5 / #256 (S4), gated behind the `browser-session` feature: the
+# CDP protocol types from the chromiumoxide project (NOT its Browser/
+# Handler, which fails the R2 attach-order rule) and the loopback/pipe
+# support crates. R1 ruled that scitadel's transport is its own; these
+# crates provide the `Command` types the transport serialises.
+chromiumoxide_cdp = { version = "0.9.1", optional = true }
+chromiumoxide_types = { version = "0.9.1", optional = true }
+base64 = { version = "0.22", optional = true }
 
 # `O_NOFOLLOW` / `O_NONBLOCK` constants for the verified-open gate
 # `find_cached_file` runs over a DB-supplied `blob_rel_path` (#266
-# round 6): the constants are platform-specific, so we route them
-# through `libc` rather than hard-code them per target. Unix-only;
-# Windows builds don't pull libc for this crate.
+# round 6), AND the pipe()/fcntl(FD_CLOEXEC)/dup2 calls the
+# `browser-session` feature needs (ADR-007 §5, #256): the constants and
+# calls are platform-specific, so we route them through `libc` rather
+# than hard-code them per target. Unix-only; Windows builds don't pull
+# libc for this crate (and `browser-session` is only wired on unix).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -56,3 +85,11 @@ insta = { workspace = true }
 
 [lints]
 workspace = true
+
+# Integration tests that drive a real Chrome use the test-hooks feature
+# (`BrowserSessionConfig.test_only_*`, `set_handle_api_base_for_tests`).
+# `required-features` makes `cargo test` include the test only when the
+# feature is on; without it the file compiles out via its own cfg gate.
+[[test]]
+name = "browser_session"
+required-features = ["browser-session-test-hooks"]

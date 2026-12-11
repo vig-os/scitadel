@@ -198,6 +198,11 @@ pub struct ManifestArtefact {
     pub license_start: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub license_source: Option<String>,
+    /// The authentication context the bytes were fetched under (ADR-007 §1
+    /// schema and §5). Omitted when `None` so legacy manifests do not grow a
+    /// field; `Some("session:<publisher>")` for #256's browser-session route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_context: Option<String>,
     pub label: Option<String>,
     pub caption: Option<String>,
     pub source_url: Option<String>,
@@ -244,6 +249,7 @@ impl From<scitadel_db::sqlite::ArtefactRow> for ManifestArtefact {
             license_content_version: row.license_content_version,
             license_start: row.license_start,
             license_source: row.license_source,
+            auth_context: row.auth_context,
             label: row.label,
             caption: row.caption,
             source_url: row.source_url,
@@ -575,6 +581,7 @@ mod tests {
                 license_content_version: None,
                 license_start: None,
                 license_source: None,
+                auth_context: None,
                 imported_from: None,
                 retrieved_at: "2026-01-01T00:00:00+00:00".into(),
                 missing_on_disk: false,

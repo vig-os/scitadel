@@ -75,7 +75,7 @@ pub use leases::{
     unix_millis as lease_clock_ms,
 };
 pub use migrations::run_migrations;
-pub use pacer::{PolicyLookup, SqlitePacer};
+pub use pacer::{PolicyLookup, SESSION_JITTER_MS_CAP, SessionJitter, SqlitePacer};
 pub use paper_aliases::{SOURCE_BIBTEX_IMPORT, SOURCE_REKEY, SqlitePaperAliasRepository};
 pub use paper_state::{PaperState, SqlitePaperStateRepository};
 pub use paper_tags::{SqlitePaperTagRepository, TAG_SOURCE_BIBTEX_IMPORT};

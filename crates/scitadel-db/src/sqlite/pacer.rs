@@ -81,6 +81,22 @@ pub type PolicyLookup = Arc<dyn Fn(&Bucket) -> BucketPolicy + Send + Sync>;
 /// charged for a lookup on every acquire.
 pub type TotalCapLookup = Arc<dyn Fn(PaceTier, Cost) -> Option<i64> + Send + Sync>;
 
+/// Upper bound (milliseconds) of the extra wait that the pacer adds for
+/// a `PaceTier::Session` work — ADR-007 §4 reads "≥ 30 s + jitter per
+/// work". Each granted Session work permit lands at `not_before +
+/// uniform(0, SESSION_JITTER_MS_CAP)`; the min interval cursor still
+/// advances by the policy's `min_interval_ms`, so a hostile config
+/// cannot smuggle traffic through by zeroing the floor and raising the
+/// jitter.
+pub const SESSION_JITTER_MS_CAP: u64 = 15_000;
+
+/// Jitter source for the Session tier.
+///
+/// `Random` uses the thread-local RNG (production); the test harness
+/// swaps in a deterministic seeded form so the "jitter is at most 15s"
+/// assertion is not flaky.
+pub type SessionJitter = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// SQLite-backed [`Pacer`] and [`BackoffControl`].
 ///
 /// One instance per process. It is cheap to clone-by-`Arc` and safe to share:
@@ -91,6 +107,10 @@ pub struct SqlitePacer {
     /// Cross-publisher ceiling, consulted inside the transaction after the
     /// per-bucket cap. `None` for the (tier, unit) pair means no ceiling.
     total_caps: Option<TotalCapLookup>,
+    /// Session-tier jitter — only applied to `PaceTier::Session` grants
+    /// so the Handle API (`PaceTier::Meta`) and TDM endpoints keep their
+    /// own, un-jittered pacing. ADR-007 §4 names jitter for tier 4 only.
+    session_jitter_ms: SessionJitter,
     /// One `Semaphore(1)` per bucket (ADR-007 §4: "An in-process
     /// `Semaphore(1)` per bucket keeps concurrency at 1").
     ///
@@ -112,8 +132,26 @@ impl SqlitePacer {
             db,
             policies,
             total_caps: None,
+            session_jitter_ms: Arc::new(|| {
+                // Variance is bounded to the cap and bias is irrelevant
+                // (a few ms skew in jitter is not observable). Tests
+                // override this closure with a seeded deterministic
+                // source — see `session_tier_adds_bounded_jitter_to_the_permit_deadline`.
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0u64, |d| u64::from(d.subsec_nanos()));
+                nanos % (SESSION_JITTER_MS_CAP + 1)
+            }),
             gates: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Install a deterministic jitter source — used by tests to assert
+    /// that Session grants are jittered without producing flakiness.
+    #[must_use]
+    pub fn with_session_jitter(mut self, jitter: SessionJitter) -> Self {
+        self.session_jitter_ms = jitter;
+        self
     }
 
     /// Attach the cross-publisher ceiling required by ADR-007 §3/§4.
@@ -317,14 +355,28 @@ impl Pacer for SqlitePacer {
         let decision = run_blocking(move || reserve_slot(&db, &request, clock.ms)).await?;
 
         match decision {
-            GrantDecision::Granted { not_before_ms } => Ok(Permit {
-                bucket: bucket.clone(),
-                tier,
-                // `reserve_slot` only returns `Granted` for a deadline within
-                // the 10 s ceiling, so this wait is bounded and `Instant`'s
-                // `+` cannot overflow on a hostile `min_interval_ms`.
-                not_before: clock.instant + clock.wait_until(not_before_ms),
-            }),
+            GrantDecision::Granted { not_before_ms } => {
+                // ADR-007 §4: tier 4 is "≥ 30 s + jitter per work". The
+                // min-interval part is already in `not_before_ms` (the
+                // ledger cursor was advanced by `min_interval_ms`); add
+                // the jittered extra wait here so (a) it is only applied
+                // to Session grants, and (b) it does not touch the ledger
+                // (the cursor already covers it). Jitter is capped at
+                // [`SESSION_JITTER_MS_CAP`] and the deadline is still
+                // bounded by `WAIT_CEILING_MS + jitter`.
+                let jitter_ms = if matches!(tier, PaceTier::Session) {
+                    let j = (self.session_jitter_ms)();
+                    j.min(SESSION_JITTER_MS_CAP)
+                } else {
+                    0
+                };
+                let jitter = Duration::from_millis(jitter_ms);
+                Ok(Permit {
+                    bucket: bucket.clone(),
+                    tier,
+                    not_before: clock.instant + clock.wait_until(not_before_ms) + jitter,
+                })
+            }
             GrantDecision::Denied(denial) => Err(denial),
         }
     }
@@ -697,6 +749,101 @@ mod tests {
     /// so denials are compared directly rather than as a whole `Result`.
     fn denial(result: Result<Permit, PaceDenied>) -> PaceDenied {
         result.expect_err("expected a denial, got a permit")
+    }
+
+    #[tokio::test]
+    async fn session_tier_adds_bounded_jitter_to_the_permit_deadline() {
+        // ADR-007 §4 reads "≥ 30 s + jitter per work". The jitter here is
+        // injected by `with_session_jitter` for determinism; in production
+        // it is a nanosecond-based uniform value capped at SESSION_JITTER_MS_CAP.
+        let db = Database::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        // Zero min-interval so the baseline deadline is `now`.
+        let p0 = SqlitePacer::with_policies(db.clone(), HashMap::new(), policy(0, 10, 10));
+        let p = SqlitePacer::with_policies(db.clone(), HashMap::new(), policy(0, 10, 10))
+            .with_session_jitter(Arc::new(|| 7_500));
+        let no_jitter_permit = p0
+            .acquire(&bucket("pub"), PaceTier::Session, Cost::Work)
+            .await
+            .unwrap();
+        let jittered = p
+            .acquire(&bucket("pub2"), PaceTier::Session, Cost::Work)
+            .await
+            .unwrap();
+        let no_jitter_delay = no_jitter_permit
+            .not_before
+            .saturating_duration_since(std::time::Instant::now());
+        let jitter_delay = jittered
+            .not_before
+            .saturating_duration_since(std::time::Instant::now());
+        assert!(
+            jitter_delay >= Duration::from_millis(6_000)
+                && jitter_delay <= Duration::from_millis(9_000),
+            "deterministic 7.5s jitter not reflected in permit: no_jitter={no_jitter_delay:?} with={jitter_delay:?}"
+        );
+        // Ceiling: even a jitter above the cap is clamped.
+        let p_cap = SqlitePacer::with_policies(db.clone(), HashMap::new(), policy(0, 10, 10))
+            .with_session_jitter(Arc::new(|| 1_000_000));
+        let capped = p_cap
+            .acquire(&bucket("pub3"), PaceTier::Session, Cost::Work)
+            .await
+            .unwrap();
+        let capped_delay = capped
+            .not_before
+            .saturating_duration_since(std::time::Instant::now());
+        assert!(
+            capped_delay <= Duration::from_millis(SESSION_JITTER_MS_CAP + 200),
+            "jitter cap not applied: {capped_delay:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_session_tiers_do_not_get_session_jitter() {
+        // ADR-007 §4 names jitter for tier 4 only. The Handle API (Meta
+        // tier) must not drift by 0-15s on every call.
+        let db = Database::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let p = SqlitePacer::with_policies(db.clone(), HashMap::new(), policy(0, 10, 10))
+            .with_session_jitter(Arc::new(|| 15_000));
+        let meta = p
+            .acquire(&bucket("doi.org"), PaceTier::Meta, Cost::Request)
+            .await
+            .unwrap();
+        let delay = meta
+            .not_before
+            .saturating_duration_since(std::time::Instant::now());
+        assert!(
+            delay < Duration::from_millis(500),
+            "Meta tier picked up Session jitter: {delay:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_total_cap_is_counted_only_against_session_grants() {
+        // ADR-007 §4: the Session total cap must bind Session grants only,
+        // so a doi.org Meta lookup does NOT eat into the tier-4 150-works
+        // budget. Blocker 5 (b).
+        let db = Database::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let p = SqlitePacer::with_policies(db.clone(), HashMap::new(), policy(0, 100, 100))
+            .with_total_cap_map(HashMap::from([((PaceTier::Session, Cost::Work), 1)]));
+        // Burn a few Meta Request grants — those must not count against
+        // the (Session, Work) ceiling of 1.
+        for _ in 0..5 {
+            p.acquire(&bucket("doi.org"), PaceTier::Meta, Cost::Request)
+                .await
+                .expect("Meta grant must be allowed");
+        }
+        // The first Session Work still goes through.
+        p.acquire(&bucket("elsevier"), PaceTier::Session, Cost::Work)
+            .await
+            .expect("first Session work");
+        // The second Session Work hits the cap of 1.
+        let err = p
+            .acquire(&bucket("wiley"), PaceTier::Session, Cost::Work)
+            .await
+            .expect_err("second Session work must be capped");
+        assert_eq!(err, PaceDenied::DailyCap);
     }
 
     /// ADR-007 §3: tier 4 is "≤ 50 works per publisher, ≤ 150 works total".

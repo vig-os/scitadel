@@ -222,6 +222,14 @@ pub struct ArtefactWrite {
     pub license_content_version: Option<String>,
     pub license_start: Option<String>,
     pub license_source: Option<String>,
+    /// Which authentication context produced these bytes (ADR-007 §1 schema and
+    /// §5). The vocabulary migration 013 documents is `'none'`, `'ip'`,
+    /// `'token:<fingerprint>'` and `'session:<publisher>'`; `None` means the
+    /// writer established no context (legacy and import-flat rows, and today
+    /// every unauth'd fetch). The browser-session route (#256) fills
+    /// `session:<publisher>` so coverage can tell a logged-in retrieval from
+    /// an open-access one.
+    pub auth_context: Option<String>,
     pub imported_from: Option<String>,
     pub retrieved_at: String,
     /// The path is recorded but we hold no usable bytes for it.
@@ -362,6 +370,7 @@ pub fn write_artefacts_in(
                 row.license_content_version,
                 row.license_start,
                 row.license_source,
+                row.auth_context,
                 row.imported_from,
                 row.retrieved_at,
                 i64::from(row.missing_on_disk),
@@ -401,11 +410,11 @@ pub fn write_artefacts_in(
 /// `si`/`table`/`figure` slots, which no fetch writes today, and nulling
 /// them would destroy a caption the fetch knows nothing about.
 fn artefacts_insert(mode: WriteMode) -> String {
-    let values = "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)";
+    let values = "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)";
     let columns = "(id, paper_id, kind, version, locator, sha256, format, access_status,
                    route, access_basis, label, caption, source_url, publisher,
                    publisher_note, license_url, license_content_version, license_start,
-                   license_source, imported_from, retrieved_at, missing_on_disk)";
+                   license_source, auth_context, imported_from, retrieved_at, missing_on_disk)";
     match mode {
         WriteMode::IgnoreExisting => {
             format!("INSERT OR IGNORE INTO artefacts {columns} VALUES {values}")
@@ -445,6 +454,7 @@ fn artefacts_insert(mode: WriteMode) -> String {
                license_content_version = excluded.license_content_version,
                license_start = excluded.license_start,
                license_source = excluded.license_source,
+               auth_context = excluded.auth_context,
                imported_from = excluded.imported_from,
                retrieved_at = excluded.retrieved_at
              WHERE artefacts.sha256 IS NOT excluded.sha256
@@ -459,6 +469,7 @@ fn artefacts_insert(mode: WriteMode) -> String {
                 OR artefacts.license_content_version IS NOT excluded.license_content_version
                 OR artefacts.license_start IS NOT excluded.license_start
                 OR artefacts.license_source IS NOT excluded.license_source
+                OR artefacts.auth_context IS NOT excluded.auth_context
                 OR artefacts.imported_from IS NOT excluded.imported_from
                 OR artefacts.retrieved_at IS NOT excluded.retrieved_at"
         ),
@@ -515,6 +526,12 @@ pub struct DownloadWrite {
     /// grant. Deriving a licence from the route would be #261's overclaim with
     /// a URL attached.
     pub licence: Option<LicenceWrite>,
+    /// The authentication context these bytes were fetched under (ADR-007 §5).
+    /// `None` for an unauthenticated fetch — the only shape the ladder has
+    /// today — and `Some("session:<publisher>")` for the browser-session
+    /// route (#256), which is what `access_basis = 'subscription_read'`
+    /// becomes a verifiable claim by.
+    pub auth_context: Option<String>,
     /// RFC 3339 UTC: when these bytes were fetched.
     pub retrieved_at: String,
     /// The content-addressed copy. `None` means the caller could not put
@@ -691,6 +708,7 @@ pub fn record_download(conn: &mut Connection, write: &DownloadWrite) -> Result<(
             .as_ref()
             .and_then(|licence| licence.start.clone()),
         license_source: write.licence.as_ref().map(|licence| licence.source.clone()),
+        auth_context: write.auth_context.clone(),
         imported_from: None,
         retrieved_at: write.retrieved_at.clone(),
         missing_on_disk: false,
@@ -946,6 +964,10 @@ pub struct ArtefactRow {
     pub license_content_version: Option<String>,
     pub license_start: Option<String>,
     pub license_source: Option<String>,
+    /// ADR-007 §1 schema / §5. Mirrors [`ArtefactWrite::auth_context`] —
+    /// `None` on legacy rows and ladder fetches, `Some("session:<publisher>")`
+    /// on #256's browser-session route.
+    pub auth_context: Option<String>,
     /// The blob's size, or `None` when there are no bytes.
     pub bytes: Option<i64>,
     /// The blob's **root-relative** path (ADR-007 §1 "Storage"), or `None`.
@@ -999,7 +1021,7 @@ pub fn read_artefacts_for_paper(
                 a.access_status, a.route, a.access_basis, a.label, a.caption, a.source_url,
                 a.publisher, a.publisher_note, a.imported_from, a.retrieved_at,
                 a.missing_on_disk, a.license_url, a.license_content_version, a.license_start,
-                a.license_source, b.bytes, b.rel_path
+                a.license_source, a.auth_context, b.bytes, b.rel_path
            FROM artefacts a
            LEFT JOIN blobs b ON b.sha256 = a.sha256
           WHERE a.paper_id = ?1
@@ -1029,8 +1051,9 @@ pub fn read_artefacts_for_paper(
             license_content_version: row.get(19)?,
             license_start: row.get(20)?,
             license_source: row.get(21)?,
-            bytes: row.get(22)?,
-            blob_rel_path: row.get(23)?,
+            auth_context: row.get(22)?,
+            bytes: row.get(23)?,
+            blob_rel_path: row.get(24)?,
         })
     })?;
     let mut out = Vec::new();
@@ -1186,6 +1209,7 @@ mod tests {
                     // `None`: this table is the version precedence, and the
                     // licence has its own test below.
                     licence: None,
+                    auth_context: None,
                     retrieved_at: NOW.into(),
                     blob: Some(BlobWrite {
                         sha256: format!("{id}-sha"),
@@ -1268,6 +1292,7 @@ mod tests {
             license_content_version: None,
             license_start: None,
             license_source: None,
+            auth_context: None,
             imported_from: Some("/tmp/x.pdf".into()),
             retrieved_at: "2026-01-01T00:00:00+00:00".into(),
             missing_on_disk: false,
@@ -1681,6 +1706,7 @@ mod tests {
             // `the_licence_the_resolver_attributed_is_written_beside_the_bytes`
             // is the test that sets it.
             licence: None,
+            auth_context: None,
             retrieved_at: retrieved_at.into(),
             blob: Some(BlobWrite {
                 sha256: sha.into(),
