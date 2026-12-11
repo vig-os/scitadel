@@ -27,6 +27,18 @@
 disallowed-types = [
     { path = "chromiumoxide_cdp::cdp::browser_protocol::network::GetCookiesParams", reason = "ADR-007 §5 and #255 (R2 (c)): session cookies stay in the browser; no CDP command retrieves them." },
     { path = "chromiumoxide_cdp::cdp::browser_protocol::storage::GetCookiesParams", reason = "ADR-007 §5 and #255 (R2 (c)): session cookies stay in the browser; no CDP command retrieves them." },
+    # Round-6 nit C: in `chromiumoxide_cdp` 0.9.1 the `GetCookiesParams`
+    # structs are constructed through a `builder()` method that returns a
+    # separate `GetCookiesParamsBuilder` type — so a caller could hold the
+    # builder as an intermediate value under a different name even if they
+    # only produce a `GetCookiesParams` at the very end via `.build()`.
+    # The structural ban + the runtime method-name allowlist already
+    # refuse the send either way, but adding the builder type to this
+    # list is a second line of defence at import time. Verified reachable
+    # (both paths resolve against `chromiumoxide_cdp` 0.9.1's cdp.rs);
+    # this entry does not fire a `missing-reachable-type` clippy warning.
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::network::GetCookiesParamsBuilder", reason = "ADR-007 §5 and #255 (R2 (c)): the builder for `Network.getCookies` is just a second constructor shape for the banned type." },
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::storage::GetCookiesParamsBuilder", reason = "ADR-007 §5 and #255 (R2 (c)): the builder for `Storage.getCookies` is just a second constructor shape for the banned type." },
 ]
 
 # No disallowed-methods entries: `chromiumoxide_cdp` 0.9.1 exposes these

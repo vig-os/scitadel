@@ -467,6 +467,7 @@ pub async fn save_opened(
                 };
                 publish_last_denied(&state).await;
                 let _ = cdp.target_close_target(&tab_id).await;
+                cdp.close_gracefully().await;
                 drop(guard);
                 return Ok(report);
             }
@@ -489,6 +490,7 @@ pub async fn save_opened(
                 };
                 publish_last_denied(&state).await;
                 let _ = cdp.target_close_target(&tab_id).await;
+                cdp.close_gracefully().await;
                 drop(guard);
                 return Ok(report);
             }
@@ -542,6 +544,7 @@ pub async fn save_opened(
                 );
                 publish_last_denied(&state).await;
                 let _ = cdp.target_close_target(&tab_id).await;
+                cdp.close_gracefully().await;
                 drop(guard);
                 return Ok(report);
             }
@@ -613,6 +616,7 @@ pub async fn save_opened(
             &auth_context,
             &now,
             &mut report,
+            &mut human_wait,
         )
         .await?;
     } else if snapshot.citation_pdf_url.is_some() {
@@ -634,6 +638,7 @@ pub async fn save_opened(
 
     publish_last_denied(&state).await;
     let _ = cdp.target_close_target(&tab_id).await;
+    cdp.close_gracefully().await;
     drop(guard);
     Ok(report)
 }
@@ -1221,6 +1226,71 @@ async fn inspect_page(cdp: &Cdp, session: &str) -> Result<PageSnapshot, AdapterE
 
 // ---- Save helpers ----
 
+/// One fetch attempt's verdict: either a PDF body (file it), a page-level
+/// challenge (ask the human to finish it and retry), or a hard failure
+/// (give up without re-prompting).
+enum PdfFetchOutcome {
+    Ok(InPageResponse),
+    Challenge,
+    Hard,
+}
+
+async fn try_fetch_pdf_once(cdp: &Cdp, session: &str, pdf_url: &str) -> PdfFetchOutcome {
+    // Same-origin in-page fetch first (the OA data shape). On success we
+    // take ownership of the response; on a 4xx / HTML-instead-of-PDF
+    // we classify as Challenge and tell the caller to retry.
+    let same_origin = fetch_in_page(cdp, session, pdf_url).await.ok();
+    if let Some(r) = same_origin {
+        if r.status == 200
+            && !r.bytes.is_empty()
+            && matches!(magic::check("pdf", &r.bytes), MagicVerdict::Matches)
+        {
+            return PdfFetchOutcome::Ok(r);
+        }
+        if r.status >= 400 {
+            tracing::info!(
+                "PDF URL returned {}; needs_browser_challenge. url={}",
+                r.status,
+                redact_url(pdf_url)
+            );
+            return PdfFetchOutcome::Challenge;
+        }
+        if matches!(magic::check("html", &r.bytes), MagicVerdict::Matches) {
+            tracing::info!(
+                "PDF URL returned HTML (likely bot challenge); needs_browser_challenge. url={}",
+                redact_url(pdf_url)
+            );
+            return PdfFetchOutcome::Challenge;
+        }
+    }
+    tracing::info!("same-origin PDF fetch empty/non-200; trying cross-origin navigate-and-fetch");
+    match fetch_cross_origin_pdf(cdp, session, pdf_url).await {
+        Ok(r) if r.status == 200 && !r.bytes.is_empty() => PdfFetchOutcome::Ok(r),
+        Ok(r) => {
+            let status = r.status;
+            if status >= 400 {
+                tracing::info!(
+                    "cross-origin PDF returned {status}; needs_browser_challenge. url={}",
+                    redact_url(pdf_url)
+                );
+                PdfFetchOutcome::Challenge
+            } else if matches!(magic::check("html", &r.bytes), MagicVerdict::Matches) {
+                tracing::info!(
+                    "cross-origin PDF returned HTML; needs_browser_challenge. url={}",
+                    redact_url(pdf_url)
+                );
+                PdfFetchOutcome::Challenge
+            } else {
+                PdfFetchOutcome::Hard
+            }
+        }
+        Err(e) => {
+            tracing::warn!("cross-origin PDF navigate-and-fetch failed: {e}; filing nothing");
+            PdfFetchOutcome::Hard
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn save_fulltext_pdf(
     db: &Database,
@@ -1231,67 +1301,35 @@ async fn save_fulltext_pdf(
     auth_context: &str,
     now: &str,
     report: &mut SaveReport,
+    human_wait: &mut HumanWaiter<'_>,
 ) -> Result<(), AdapterError> {
-    // Try the same-origin in-page fetch first (the OA data shape).
-    let same_origin = fetch_in_page(cdp, session, pdf_url).await.ok();
-    let good_same_origin = matches!(
-        same_origin.as_ref(),
-        Some(r) if r.status == 200 && !r.bytes.is_empty() && matches!(
-            magic::check("pdf", &r.bytes),
-            MagicVerdict::Matches
-        )
-    );
-    let fetched = if good_same_origin {
-        same_origin.expect("same-origin guard just set this")
-    } else {
-        // Diagnose the shape of the failure. A 401/403/HTML response is a
-        // paywall or bot-challenge; the PDF was never served, and the
-        // caller must NOT file HTML in its place (blocker 1). Only a
-        // same-origin "no CORS" failure (empty response, not a 4xx) is
-        // worth retrying as a cross-origin navigate-and-fetch.
-        if let Some(r) = same_origin.as_ref() {
-            let status = r.status;
-            if status >= 400 {
-                tracing::info!(
-                    "PDF URL returned {status}; treating as needs_browser_challenge, \
-                     filing nothing. url={}",
-                    redact_url(pdf_url)
-                );
-                report.needs_browser_challenge = true;
+    // Retry a 403/HTML-challenge on the PDF URL WITHIN the same Work
+    // permit: let the human finish the bot challenge (or sign in) in
+    // the browser window and press Enter again, same as the page-level
+    // challenge retry loop above. The pacer grant was taken when
+    // `save_opened` entered save-time; the retry re-reads the PDF URL,
+    // it does not take a new grant.
+    let mut attempts: usize = 0;
+    let fetched = loop {
+        attempts += 1;
+        match try_fetch_pdf_once(cdp, session, pdf_url).await {
+            PdfFetchOutcome::Ok(r) => break r,
+            PdfFetchOutcome::Hard => {
+                // Not a bot challenge: don't ask the human to retry; just
+                // leave `needs_browser_challenge` unset and file nothing.
                 return Ok(());
             }
-            // 2xx but not a PDF body — HTML served where a PDF was expected.
-            if matches!(magic::check("html", &r.bytes), MagicVerdict::Matches) {
-                tracing::info!(
-                    "PDF URL returned HTML (likely bot challenge); filing nothing. url={}",
-                    redact_url(pdf_url)
-                );
-                report.needs_browser_challenge = true;
-                return Ok(());
-            }
-        }
-        tracing::info!(
-            "same-origin PDF fetch empty/non-200; trying cross-origin navigate-and-fetch"
-        );
-        match fetch_cross_origin_pdf(cdp, session, pdf_url).await {
-            Ok(r) if r.status == 200 && !r.bytes.is_empty() => r,
-            Ok(r) => {
-                let status = r.status;
-                if status >= 400 {
-                    tracing::info!(
-                        "cross-origin PDF returned {status}; needs_browser_challenge, \
-                         filing nothing. url={}",
-                        redact_url(pdf_url)
-                    );
+            PdfFetchOutcome::Challenge => {
+                if attempts > MAX_CHALLENGE_RETRIES {
                     report.needs_browser_challenge = true;
-                } else if matches!(magic::check("html", &r.bytes), MagicVerdict::Matches) {
-                    report.needs_browser_challenge = true;
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            Err(e) => {
-                tracing::warn!("cross-origin PDF navigate-and-fetch failed: {e}; filing nothing");
-                return Ok(());
+                tracing::info!(
+                    "browser-session: the PDF URL returned a challenge; finish \
+                     it in the browser window and press Enter to retry \
+                     (attempt {attempts}/{MAX_CHALLENGE_RETRIES})"
+                );
+                human_wait().await;
             }
         }
     };

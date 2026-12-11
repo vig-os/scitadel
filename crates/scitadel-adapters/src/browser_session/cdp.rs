@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chromiumoxide_cdp::cdp::browser_protocol::browser::CloseParams as BrowserCloseParams;
 use chromiumoxide_cdp::cdp::browser_protocol::fetch::{
     ContinueRequestParams, EnableParams as FetchEnableParams, FailRequestParams, RequestPattern,
     RequestStage,
@@ -259,6 +260,10 @@ impl Cdp {
         "Page.navigate",
         "Runtime.evaluate",
         "Runtime.runIfWaitingForDebugger",
+        // Graceful shutdown (round-6 nit C): Chrome flushes the profile's
+        // cookie database on `Browser.close`. We send this before killing
+        // the child so a sign-in cookie set inside the session survives.
+        "Browser.close",
     ];
 
     /// Serialise a typed `chromiumoxide_cdp` command and send it under the
@@ -433,11 +438,34 @@ impl Cdp {
         self.call(Some(session), &params).await
     }
 
-    /// Kill the browser and reap it.
+    /// Kill the browser and reap it. Synchronous; called from
+    /// `BrowserGuard::drop` and from `close_gracefully` as a fallback.
     pub fn kill(&self) {
         let mut c = self.child.lock().unwrap();
         let _ = c.kill();
         let _ = c.wait();
+    }
+
+    /// Graceful shutdown (round-6 nit C): send `Browser.close` over the
+    /// pipe so Chrome's exit path runs — the profile's cookie DB is
+    /// flushed so any sign-in cookie set during the session survives.
+    /// A `SIGKILL` fallback (via `kill()`) still fires after a short
+    /// wait so a Chrome build that ignored the close request (or a
+    /// child that is already dead) does not leave a zombie.
+    ///
+    /// Idempotent and best-effort: any error on the send is swallowed,
+    /// and `kill()` is safe to call on an already-exited child.
+    pub async fn close_gracefully(&self) {
+        // Best-effort: swallow errors. If the pipe is already dead
+        // (Chrome crashed) the call returns Err and we fall through to
+        // kill() immediately.
+        let params = BrowserCloseParams::default();
+        let send = self.call::<BrowserCloseParams>(None, &params);
+        let _ = tokio::time::timeout(Duration::from_millis(500), send).await;
+        // Give Chrome a tick to finish writing the cookie DB and exit
+        // its own event loop before the hard kill.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.kill();
     }
 }
 
@@ -459,6 +487,15 @@ impl Cdp {
 const _COOKIE_COMMANDS_STILL_LIVE_WHERE_CLIPPY_BANS_THEM: fn() = || {
     let _: Option<chromiumoxide_cdp::cdp::browser_protocol::network::GetCookiesParams> = None;
     let _: Option<chromiumoxide_cdp::cdp::browser_protocol::storage::GetCookiesParams> = None;
+    // Round-6 nit C: the builder types for `Network.getCookies` and
+    // `Storage.getCookies` are reachable public types in
+    // `chromiumoxide_cdp` 0.9.1 (another constructor shape for the
+    // banned Params struct). Anchoring them here keeps the clippy.toml
+    // disallowed-types entries pointing at paths that still exist.
+    let _: Option<chromiumoxide_cdp::cdp::browser_protocol::network::GetCookiesParamsBuilder> =
+        None;
+    let _: Option<chromiumoxide_cdp::cdp::browser_protocol::storage::GetCookiesParamsBuilder> =
+        None;
 };
 
 impl Drop for Cdp {
@@ -703,6 +740,8 @@ mod tests {
             "Page.navigate",
             "Runtime.evaluate",
             "Runtime.runIfWaitingForDebugger",
+            // Graceful shutdown added in round 6 (nit C).
+            "Browser.close",
         ];
         assert_eq!(Cdp::ALLOWED_METHODS, expected);
     }
@@ -728,6 +767,7 @@ mod tests {
             NavigateParams::method_id(),
             EvaluateParams::method_id(),
             RunIfWaitingForDebuggerParams::method_id(),
+            BrowserCloseParams::method_id(),
         ];
         for id in &ids {
             let name: &str = id.as_ref();
