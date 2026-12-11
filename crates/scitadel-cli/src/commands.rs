@@ -3305,6 +3305,40 @@ fn render_acquire(report: &scitadel_adapters::acquire::AcquireReport) -> String 
 #[cfg(feature = "browser-session")]
 #[allow(clippy::similar_names)] // `paper`, `pacer`, `papers` are all load-bearing nouns here.
 pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Result<()> {
+    // Human-wait factory: each call returns a fresh stdin-line future so
+    // the save flow can re-prompt on a bot-challenge retry within the
+    // same pacer grant.
+    let human_wait: scitadel_adapters::browser_session::HumanWaiter<'_> = Box::new(|| {
+        Box::pin(async {
+            tokio::task::spawn_blocking(|| {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+            })
+            .await
+            .ok();
+        })
+    });
+    acquire_browser_with_waiter(paper_prefix, url, json, human_wait).await
+}
+
+/// The testable body of `acquire-browser`. Same contract as the top-level
+/// `acquire_browser`, except the `human_wait` factory is injected — the CLI
+/// entry point wraps `std::io::stdin().read_line` into one, the integration
+/// test uses a short-sleep stub so the test does not block on a terminal.
+///
+/// Every other piece of the real CLI flow is exercised here: the project
+/// marker gate, `load_config`, the `.scitadel/config.toml` browser-session
+/// loader, the pacer construction (`build_tier4_pacer`), the Handle API
+/// lookup (via `set_handle_api_base_for_tests` under the test-hooks
+/// feature), the `--url` bucket check, and `save_opened` itself.
+#[cfg(feature = "browser-session")]
+#[allow(clippy::similar_names)]
+pub async fn acquire_browser_with_waiter(
+    paper_prefix: &str,
+    url: &str,
+    json: bool,
+    human_wait: scitadel_adapters::browser_session::HumanWaiter<'_>,
+) -> Result<()> {
     use std::sync::Arc;
 
     use scitadel_adapters::browser_session::{OpenedWork, save_opened};
@@ -3386,11 +3420,13 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
         scitadel_adapters::browser_session::resolve_doi_handle_urls(&http, doi_ref)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let resolved_target_host = handle_targets
-        .first()
-        .and_then(|t| url::Url::parse(t).ok())
-        .and_then(|u| u.host_str().map(str::to_string));
-    verify_url_matches_doi_bucket(&http, doi_ref, url, resolved_target_host.as_deref())?;
+    // The full first target URL (not just its host): preserves the port
+    // so a fixture publisher on a non-default port still bucket-matches
+    // the `--url` when both are on the same host. In production every
+    // publisher URL is on a default port (443) so the port-stripping
+    // branch was invisible, but the CLI-e2e test exposes it.
+    let resolved_target_url = handle_targets.first().cloned();
+    verify_url_matches_doi_bucket(&http, doi_ref, url, resolved_target_url.as_deref())?;
 
     let work = OpenedWork {
         paper_id: paper.id.as_str().to_string(),
@@ -3403,25 +3439,13 @@ pub async fn acquire_browser(paper_prefix: &str, url: &str, json: bool) -> Resul
         pre_resolved_handle_urls: handle_targets,
     };
 
-    // Human-wait factory: each call returns a fresh stdin-line future so
-    // the save flow can re-prompt on a bot-challenge retry within the
-    // same pacer grant.
+    // The caller supplies the human-wait factory. The CLI entry point
+    // wraps stdin.read_line; the integration test supplies a sleep stub.
     println!(
         "  Opening {} in scitadel's browser tab.\n  Finish any sign-in or bot \
          challenge; when the full text is showing, press Enter here to save.",
         url
     );
-    let human_wait: scitadel_adapters::browser_session::HumanWaiter<'_> = Box::new(|| {
-        Box::pin(async {
-            tokio::task::spawn_blocking(|| {
-                let mut line = String::new();
-                let _ = std::io::stdin().read_line(&mut line);
-            })
-            .await
-            .ok();
-        })
-    });
-
     let report = save_opened(&db, generic_pacer, &http, &browser_cfg, &work, human_wait)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -3623,16 +3647,16 @@ fn verify_url_matches_doi_bucket(
     http: &scitadel_http::PacedClient,
     _doi: &str,
     url: &str,
-    resolved_target_host: Option<&str>,
+    resolved_target: Option<&str>,
 ) -> Result<()> {
-    verify_url_matches_doi_bucket_with(http.policy(), url, resolved_target_host)
+    verify_url_matches_doi_bucket_with(http.policy(), url, resolved_target)
 }
 
 #[cfg(feature = "browser-session")]
 fn verify_url_matches_doi_bucket_with(
     policy: &scitadel_http::BucketPolicyTable,
     url: &str,
-    resolved_target_host: Option<&str>,
+    resolved_target: Option<&str>,
 ) -> Result<()> {
     let parsed =
         url::Url::parse(url).map_err(|e| anyhow::anyhow!("--url `{url}` is not a URL: {e}"))?;
@@ -3641,21 +3665,27 @@ fn verify_url_matches_doi_bucket_with(
     // nothing to compare against. `resolve_doi_handle_urls` now refuses
     // that case before the call reaches here, but this arm is kept so
     // the bucket check cannot be silently skipped. (Round-5 blocker 2.)
-    let Some(target_host) = resolved_target_host else {
+    let Some(resolved_target) = resolved_target else {
         anyhow::bail!(
             "refusing: the paper's DOI did not resolve to any URL target. \
              Either correct the paper's DOI or queue it through a route that \
              does not depend on the Handle API."
         );
     };
-    // Build a synthetic URL for the target host so we can pass it through
-    // the same `bucket_for` and compare bucket-to-bucket.
-    let target_url = url::Url::parse(&format!("https://{target_host}/"))
-        .map_err(|e| anyhow::anyhow!("DOI target `{target_host}` is not a URL: {e}"))?;
+    // `resolved_target` may be a full URL (the canonical path, passed
+    // from `acquire_browser` so the port survives) or a bare host (the
+    // path legacy unit tests used). Parse as a URL first, otherwise fall
+    // back to the historical `https://{host}/` synthesis.
+    let target_url: url::Url = url::Url::parse(resolved_target).or_else(|_| {
+        url::Url::parse(&format!("https://{resolved_target}/")).map_err(|e| {
+            anyhow::anyhow!("DOI target `{resolved_target}` is not a URL or a host: {e}")
+        })
+    })?;
     let target_bucket = policy.bucket_for(&target_url);
     if url_bucket == target_bucket {
         return Ok(());
     }
+    let target_host = target_url.host_str().unwrap_or(resolved_target);
     anyhow::bail!(
         "refusing: `--url` lands in publisher bucket `{}` but the paper's DOI \
          target (`{target_host}`) is in bucket `{}`. Open the publisher's URL \
@@ -4001,6 +4031,669 @@ mod browser_session_cli_tests {
             0,
             "doi.org Meta lookups must not land in the Session/Work ledger"
         );
+    }
+}
+
+/// Pacer-ledger tests with pre-seeded rows (round-6 brief B, parts (c)-(d)).
+///
+/// Separate from `browser_session_cli_tests` because these tests seed the
+/// `pacer_grants` table directly rather than taking 50 permits for real —
+/// the CLI's tier-4 pacer uses `SqlitePacer`, which counts rows in the
+/// `pacer_grants` table for cap enforcement. Pre-seeding the rows is the
+/// documented way to exercise cap boundaries without a long wall-time run.
+#[cfg(all(test, feature = "browser-session"))]
+mod tier4_pacer_cap_tests {
+    use super::build_tier4_pacer;
+    use scitadel_core::ports::{Bucket, Cost, PaceDenied, PaceTier, Pacer};
+    use scitadel_db::sqlite::Database;
+    use tempfile::TempDir;
+
+    /// Insert `n` pre-seeded `pacer_grants` rows for the given bucket at
+    /// `tier`/`cost`. Each row is 10 ms older than the previous so they
+    /// all land inside the pacer's accounting window (default 24 h) but
+    /// not at the same instant (the ledger's `(bucket,tier,unit,ms)`
+    /// doesn't need to be unique, but staggering keeps the test readable).
+    fn seed_grants(db: &Database, bucket: &str, tier: PaceTier, cost: Cost, n: usize) {
+        let conn = db.conn().unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let tier_str = tier.label();
+        let cost_str = match cost {
+            Cost::Request => "request",
+            Cost::Work => "work",
+        };
+        for i in 0..n {
+            conn.execute(
+                "INSERT INTO pacer_grants (bucket, tier, unit, granted_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![bucket, tier_str, cost_str, now_ms - (i as i64 * 10)],
+            )
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn per_publisher_cap_50_refuses_the_51st_on_preseeded_ledger() {
+        // Round-6 brief B (c), per-publisher half: the tier-4 pacer caps
+        // a single publisher bucket at 50 work grants per window. We
+        // pre-seed 50 and then try to acquire one more; the pacer must
+        // refuse with CapExceeded rather than running the 51st.
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        db.migrate().unwrap();
+        let pacer = build_tier4_pacer(&db, &["publisher.example"]);
+        // Seed 50 Session/Work grants on the fixture publisher bucket.
+        seed_grants(&db, "publisher.example", PaceTier::Session, Cost::Work, 50);
+        // Also seed 50 Session/Request so the per-publisher request_cap
+        // is not what refuses the acquire — the policy's per-bucket cap
+        // is on grants of this (tier, unit); seeding to the brink makes
+        // the next acquire the one that exceeds.
+        let err = pacer
+            .acquire(
+                &Bucket("publisher.example".into()),
+                PaceTier::Session,
+                Cost::Work,
+            )
+            .await
+            .expect_err("the 51st Session/Work permit must be refused");
+        assert!(
+            matches!(err, PaceDenied::DailyCap),
+            "expected DailyCap for the 51st grant, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_total_cap_150_refuses_the_151st_across_publishers() {
+        // Round-6 brief B (c), total half: the tier-4 pacer caps all
+        // Session/Work grants across every publisher bucket at 150 per
+        // window. Pre-seed 50 grants on each of three distinct publisher
+        // buckets (150 total) and confirm the 151st on a *fourth*
+        // publisher is refused — the total cap is per (tier, cost), not
+        // per bucket.
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        db.migrate().unwrap();
+        // Four buckets on the allow_hosts list so each has a tier-4
+        // override applied (the per-publisher cap 50 is NOT what refuses
+        // here — the total 150 is).
+        let pacer = build_tier4_pacer(
+            &db,
+            &[
+                "pubA.example",
+                "pubB.example",
+                "pubC.example",
+                "pubD.example",
+            ],
+        );
+        for b in ["pubA.example", "pubB.example", "pubC.example"] {
+            seed_grants(&db, b, PaceTier::Session, Cost::Work, 50);
+        }
+        // pubD has no seeded grants — a per-publisher attempt would be
+        // the FIRST on this bucket, yet must still refuse because the
+        // total is already at 150.
+        let err = pacer
+            .acquire(
+                &Bucket("pubD.example".into()),
+                PaceTier::Session,
+                Cost::Work,
+            )
+            .await
+            .expect_err(
+                "the 151st Session/Work across publishers must be refused by the total cap",
+            );
+        assert!(
+            matches!(err, PaceDenied::DailyCap),
+            "expected DailyCap for the 151st total grant, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doi_org_handle_lookups_do_not_count_against_tier4_caps() {
+        // Round-6 brief B (d): the doi.org Handle API is Meta-tier; it
+        // must not land in the Session/Work ledger nor trip the tier-4
+        // caps.  Seed a crowd of doi.org Meta/Request grants at the
+        // ledger (far past the tier-4 total), then take the first
+        // Session/Work grant on a real publisher bucket and confirm it
+        // succeeds.
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        db.migrate().unwrap();
+        let pacer = build_tier4_pacer(&db, &["doi.org", "publisher.example"]);
+        // 500 doi.org Meta/Request grants: well past the Session/Work
+        // 150 total cap. The cap must not see them.
+        seed_grants(&db, "doi.org", PaceTier::Meta, Cost::Request, 500);
+        // A fresh publisher Session/Work grant must still be allowed.
+        pacer
+            .acquire(
+                &Bucket("publisher.example".into()),
+                PaceTier::Session,
+                Cost::Work,
+            )
+            .await
+            .expect(
+                "doi.org Meta/Request grants must not count against the tier-4 \
+                 Session/Work caps — a publisher's first Work permit is still allowed",
+            );
+        // And the doi.org Session/Work ledger must still read zero.
+        assert_eq!(
+            pacer
+                .spent(&Bucket("doi.org".into()), PaceTier::Session, Cost::Work)
+                .await
+                .unwrap(),
+            0,
+            "doi.org Meta lookups must not land in the Session/Work ledger at all"
+        );
+    }
+}
+
+/// End-to-end tests of `acquire_browser_with_waiter` (round-6 brief B,
+/// parts (a) and (b)). Driven through real Chrome against fixture servers
+/// bound dual-stack on `[::]:0` so the real-DNS entries for
+/// `*.localtest.me` (which resolve publicly to the loopback addresses
+/// `127.0.0.1` and `::1`) reach the fixtures without any `host_map` — the
+/// CLI config loader does not currently read a `host_map` from config.toml,
+/// so the test uses real DNS exactly as a production run would.
+///
+/// The Handle API fixture is swapped in at runtime via
+/// [`scitadel_adapters::browser_session::set_handle_api_base_for_tests`]
+/// — which only exists under the `browser-session-test-hooks` feature.
+/// `SCITADEL_WORKSPACE` and `SCITADEL_DB` are process-global, so a
+/// `tokio::Mutex` serialises every test in this module.
+#[cfg(all(test, feature = "browser-session-test-hooks"))]
+mod browser_session_cli_e2e_tests {
+    use super::*;
+    use scitadel_adapters::browser_session::set_handle_api_base_for_tests;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    /// Every CLI e2e test reaches into `SCITADEL_WORKSPACE`/`SCITADEL_DB`
+    /// and the process-global Handle API base. One lock is enough; the
+    /// tests do not run in parallel with each other.
+    static CLI_E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn chrome_from_env() -> Option<String> {
+        std::env::var("SCITADEL_TEST_CHROME").ok().filter(|s| {
+            if std::path::PathBuf::from(s).is_file() {
+                true
+            } else {
+                eprintln!("skipping: SCITADEL_TEST_CHROME is set but `{s}` is not a file");
+                false
+            }
+        })
+    }
+
+    /// Assert that `<host>` resolves to loopback via the system resolver.
+    /// Round-6 brief: "If real DNS for localtest.me is unavailable, STOP
+    /// and report rather than faking it."
+    fn assert_localtest_me_resolves(host: &str) {
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<_> = (host, 80)
+            .to_socket_addrs()
+            .expect("localtest.me must resolve via system DNS")
+            .collect();
+        assert!(!addrs.is_empty());
+        assert!(
+            addrs.iter().all(|a| a.ip().is_loopback()),
+            "localtest.me must resolve to loopback only; got {addrs:?}"
+        );
+    }
+
+    type Hdr = (&'static str, String);
+    type Responder =
+        Arc<dyn Fn(&str) -> (String, Vec<u8>, String, Vec<Hdr>) + Send + Sync + 'static>;
+
+    struct FixtureServer {
+        addr: SocketAddr,
+        // Retained for symmetry with the adapter-level fixture servers
+        // (and for any future assertion that needs a hit counter here);
+        // today no CLI e2e assertion reads it.
+        #[allow(dead_code)]
+        hits: Arc<AtomicUsize>,
+    }
+
+    fn start_server(bind: &str, responder: Responder) -> FixtureServer {
+        let listener = TcpListener::bind(bind).expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let hits = hits_c.clone();
+                let responder = responder.clone();
+                thread::spawn(move || handle_conn(&mut s, &responder, &hits));
+            }
+        });
+        FixtureServer { addr, hits }
+    }
+
+    fn handle_conn(s: &mut TcpStream, responder: &Responder, hits: &AtomicUsize) {
+        let mut buf = [0u8; 8192];
+        let n = match s.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let first = req.lines().next().unwrap_or("");
+        if !(first.ends_with("HTTP/1.1") || first.ends_with("HTTP/1.0")) {
+            return;
+        }
+        hits.fetch_add(1, Ordering::SeqCst);
+        let path = first.split_whitespace().nth(1).unwrap_or("/");
+        let (status, body, ctype, extra_headers) = responder(path);
+        let mut header_lines = String::new();
+        for (k, v) in extra_headers {
+            use std::fmt::Write as _;
+            let _ = write!(header_lines, "{k}: {v}\r\n");
+        }
+        let response = format!(
+            "HTTP/1.1 {status}\r\n\
+             Content-Type: {ctype}\r\n\
+             Content-Length: {}\r\n\
+             {header_lines}\r\n",
+            body.len()
+        );
+        let _ = s.write_all(response.as_bytes());
+        let _ = s.write_all(&body);
+    }
+
+    /// Minimal article with a padded body, citation_title meta, and a
+    /// `citation_pdf_url` pointing at the fixture CDN.
+    fn article_html(cdn_pdf_url: &str) -> String {
+        let lipsum = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. \
+            Pellentesque condimentum, mauris in posuere scelerisque, enim justo \
+            interdum lorem, at mattis urna metus a tortor. Vestibulum ac dolor \
+            at velit cursus imperdiet. ";
+        let mut body_text = String::new();
+        while body_text.len() < 2400 {
+            body_text.push_str(lipsum);
+        }
+        format!(
+            "<!DOCTYPE html><html><head>\
+             <title>CLI E2E Fixture Article</title>\
+             <meta name=\"citation_title\" content=\"CLI E2E Fixture Article\">\
+             <meta name=\"citation_author\" content=\"Author, A\">\
+             <meta name=\"citation_pdf_url\" content=\"{cdn_pdf_url}\">\
+             </head><body>\
+             <article class=\"article-body\">\
+             <h1>CLI E2E Fixture Article</h1>\
+             <section class=\"fulltext\"><p>{body_text}</p></section>\
+             </article>\
+             </body></html>"
+        )
+    }
+
+    fn tiny_pdf_bytes() -> Vec<u8> {
+        let mut v = b"%PDF-1.4\n% fixture\n1 0 obj << /Type /Catalog >> endobj\n".to_vec();
+        v.extend_from_slice(&[0u8; 32]);
+        v.extend_from_slice(b"\n%%EOF\n");
+        v
+    }
+
+    /// Handle API fixture: any request → a JSON body whose first `URL` entry
+    /// is the article URL. `set_handle_api_base_for_tests` points
+    /// `resolve_doi_handle_urls` here.
+    fn handle_api_responder(article_url: String) -> Responder {
+        Arc::new(move |_path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+            let body = serde_json::json!({
+                "responseCode": 1,
+                "handle": "10.1021/jacs.fixture",
+                "values": [
+                    { "type": "URL", "data": { "value": article_url } }
+                ],
+            })
+            .to_string();
+            (
+                "200 OK".into(),
+                body.into_bytes(),
+                "application/json".into(),
+                vec![],
+            )
+        })
+    }
+
+    fn fresh_profile(tag: &str) -> PathBuf {
+        let root = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let p = PathBuf::from(format!(
+            "{}/.cache/scitadel/t256-cli-{tag}-{}",
+            root,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// Prepare a scitadel workspace with a `.scitadel/` marker and a
+    /// `config.toml` naming the fixture chrome, profile dir and the
+    /// allow_hosts (including the fixture CDN host, both reachable via
+    /// real DNS). Returns the workspace (held so it is deleted when the
+    /// test ends) and the DB path.
+    fn prepare_workspace(
+        chrome: &str,
+        profile: &std::path::Path,
+        allow_hosts: &[&str],
+    ) -> (TempDir, PathBuf) {
+        let ws = TempDir::new().unwrap();
+        let dot = ws.path().join(".scitadel");
+        std::fs::create_dir_all(&dot).unwrap();
+        let allow_toml = allow_hosts
+            .iter()
+            .map(|h| format!("\"{h}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let config = format!(
+            "[acquire.browser]\n\
+             chrome_path = \"{chrome}\"\n\
+             profile_dir = \"{}\"\n\
+             allow_hosts = [{allow_toml}]\n\
+             extra_args = [\"--headless=new\", \"--no-sandbox\", \"--disable-popup-blocking\"]\n",
+            profile.display()
+        );
+        std::fs::write(dot.join("config.toml"), config).unwrap();
+        let db_path = dot.join("scitadel.db");
+        (ws, db_path)
+    }
+
+    /// Insert one paper with the given DOI and title.
+    fn insert_paper(db_path: &std::path::Path, paper_id: &str, title: &str, doi: &str) {
+        let db = Database::open(db_path).unwrap();
+        db.migrate().unwrap();
+        let conn = db.conn().unwrap();
+        conn.execute(
+            "INSERT INTO papers (id, title, authors, created_at, updated_at, doi) \
+             VALUES (?, ?, '[\"Author, A\"]', '2026-01-01T00:00:00+00:00', \
+             '2026-01-01T00:00:00+00:00', ?)",
+            [paper_id, title, doi],
+        )
+        .unwrap();
+    }
+
+    fn test_waiter() -> scitadel_adapters::browser_session::HumanWaiter<'static> {
+        Box::new(|| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            })
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cli_acquire_browser_saves_fulltext_pdf_with_adr_columns() {
+        // Round-6 brief B (a): `scitadel acquire-browser` end-to-end
+        // against real Chrome and fixture Handle API / publisher / CDN
+        // servers. Asserts the artefacts row carries the ADR-007 §5
+        // columns the brief names: access_basis = subscription_read,
+        // auth_context = session:<publisher>. The DOI 10.1021/jacs.fixture
+        // classifies as ACS, so the auth_context is `session:acs`.
+        let _g = CLI_E2E_LOCK.lock().await;
+        let Some(chrome) = chrome_from_env() else {
+            eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+            return;
+        };
+        assert_localtest_me_resolves("pub.localtest.me");
+        assert_localtest_me_resolves("cdn.localtest.me");
+
+        // Fixture servers bound dual-stack on `[::]:0` so a real DNS
+        // lookup for `*.localtest.me` (which answers with 127.0.0.1 and
+        // ::1) connects regardless of the family Chrome picks.
+        let cdn_pdf = tiny_pdf_bytes();
+        let cdn_pdf_c = cdn_pdf.clone();
+        let cdn = start_server(
+            "[::]:0",
+            Arc::new(move |path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+                if path == "/paper.pdf" {
+                    (
+                        "200 OK".into(),
+                        cdn_pdf_c.clone(),
+                        "application/pdf".into(),
+                        vec![],
+                    )
+                } else {
+                    (
+                        "404 Not Found".into(),
+                        b"not found".to_vec(),
+                        "text/plain".into(),
+                        vec![],
+                    )
+                }
+            }),
+        );
+        let cdn_pdf_url = format!("http://cdn.localtest.me:{}/paper.pdf", cdn.addr.port());
+        let article_body = article_html(&cdn_pdf_url);
+        let article_bytes = article_body.as_bytes().to_vec();
+        let publisher = start_server(
+            "[::]:0",
+            Arc::new(move |_path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+                (
+                    "200 OK".into(),
+                    article_bytes.clone(),
+                    "text/html".into(),
+                    vec![],
+                )
+            }),
+        );
+        let article_url = format!("http://pub.localtest.me:{}/article", publisher.addr.port());
+        let handle_api = start_server("[::]:0", handle_api_responder(article_url.clone()));
+        let handle_api_base = format!("http://handle.localtest.me:{}", handle_api.addr.port());
+        set_handle_api_base_for_tests(Some(handle_api_base));
+
+        let profile = fresh_profile("a");
+        let (ws_guard, db_path) = prepare_workspace(
+            &chrome,
+            &profile,
+            &[
+                "pub.localtest.me",
+                "cdn.localtest.me",
+                "handle.localtest.me",
+                "localtest.me",
+            ],
+        );
+        insert_paper(
+            &db_path,
+            "p-e2e-a",
+            "CLI E2E Fixture Article",
+            "10.1021/jacs.fixture",
+        );
+
+        unsafe {
+            std::env::set_var("SCITADEL_WORKSPACE", ws_guard.path());
+            std::env::set_var("SCITADEL_DB", &db_path);
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(90),
+            super::acquire_browser_with_waiter(
+                "p-e2e-a",
+                &article_url,
+                /*json*/ false,
+                test_waiter(),
+            ),
+        )
+        .await
+        .expect("acquire_browser_with_waiter timed out");
+
+        // Restore env before assertions so a panic doesn't leak state.
+        unsafe {
+            std::env::remove_var("SCITADEL_WORKSPACE");
+            std::env::remove_var("SCITADEL_DB");
+        }
+        set_handle_api_base_for_tests(None);
+
+        result.expect("acquire_browser_with_waiter returned Err");
+
+        // The paper's row must now carry a fulltext_pdf artefact with the
+        // ADR-007 §5 columns the brief names.
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.conn().unwrap();
+        let (ab, auth, route, kind): (String, Option<String>, String, String) = conn
+            .query_row(
+                "SELECT access_basis, auth_context, route, kind FROM artefacts \
+                 WHERE paper_id = 'p-e2e-a' AND kind = 'fulltext_pdf'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap_or_else(|e| panic!("no fulltext_pdf artefact for p-e2e-a: {e}"));
+        assert_eq!(ab, "subscription_read");
+        assert_eq!(auth.as_deref(), Some("session:acs"));
+        assert_eq!(route, "browser_session");
+        assert_eq!(kind, "fulltext_pdf");
+
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cli_second_acquire_within_30s_is_refused_by_session_pacing() {
+        // Round-6 brief B (b): a second `scitadel acquire-browser` on the
+        // same publisher bucket within 30 s is refused by the tier-4
+        // Session pacer with a clear error. We prove this by pre-seeding
+        // one Session/Work grant on the publisher bucket (equivalent to
+        // "the previous save just completed") and then calling
+        // `acquire_browser_with_waiter`; the pacer trips WaitTooLong
+        // inside save_opened and the call returns Err.
+        let _g = CLI_E2E_LOCK.lock().await;
+        let Some(chrome) = chrome_from_env() else {
+            eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+            return;
+        };
+        assert_localtest_me_resolves("pub.localtest.me");
+
+        let cdn_pdf = tiny_pdf_bytes();
+        let cdn_pdf_c = cdn_pdf.clone();
+        let cdn = start_server(
+            "[::]:0",
+            Arc::new(move |path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+                if path == "/paper.pdf" {
+                    (
+                        "200 OK".into(),
+                        cdn_pdf_c.clone(),
+                        "application/pdf".into(),
+                        vec![],
+                    )
+                } else {
+                    (
+                        "404 Not Found".into(),
+                        b"not found".to_vec(),
+                        "text/plain".into(),
+                        vec![],
+                    )
+                }
+            }),
+        );
+        let cdn_pdf_url = format!("http://cdn.localtest.me:{}/paper.pdf", cdn.addr.port());
+        let article_body = article_html(&cdn_pdf_url);
+        let article_bytes = article_body.as_bytes().to_vec();
+        let publisher = start_server(
+            "[::]:0",
+            Arc::new(move |_path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+                (
+                    "200 OK".into(),
+                    article_bytes.clone(),
+                    "text/html".into(),
+                    vec![],
+                )
+            }),
+        );
+        let article_url = format!("http://pub.localtest.me:{}/article", publisher.addr.port());
+        let handle_api = start_server("[::]:0", handle_api_responder(article_url.clone()));
+        let handle_api_base = format!("http://handle.localtest.me:{}", handle_api.addr.port());
+        set_handle_api_base_for_tests(Some(handle_api_base));
+
+        let profile = fresh_profile("b");
+        let (ws_guard, db_path) = prepare_workspace(
+            &chrome,
+            &profile,
+            &[
+                "pub.localtest.me",
+                "cdn.localtest.me",
+                "handle.localtest.me",
+                "localtest.me",
+            ],
+        );
+        insert_paper(
+            &db_path,
+            "p-e2e-b",
+            "CLI E2E Fixture Article",
+            "10.1021/jacs.fixture",
+        );
+
+        // Pre-seed one Session/Work grant NOW so the pacer trips
+        // WaitTooLong on the very next Session/Work acquire.
+        //
+        // The bucket for an unknown-host URL is
+        // `registrable_domain(host):port` — for
+        // `http://pub.localtest.me:<port>/article` that is
+        // `localtest.me:<port>`. We seed under the exact runtime
+        // bucket so `next_allowed_ms` wins.
+        let publisher_bucket = format!("localtest.me:{}", publisher.addr.port());
+        {
+            let db = Database::open(&db_path).unwrap();
+            let conn = db.conn().unwrap();
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            conn.execute(
+                "INSERT INTO pacer_grants (bucket, tier, unit, granted_at_ms) \
+                 VALUES (?1, 'session', 'work', ?2)",
+                rusqlite::params![publisher_bucket, now_ms],
+            )
+            .unwrap();
+            // Force the bucket's `next_allowed_ms` 30 s into the future
+            // so the min_interval trips regardless of policy jitter.
+            conn.execute(
+                "INSERT INTO pacer_buckets (bucket, next_allowed_ms, backoff_until_ms, backoff_reason) \
+                 VALUES (?1, ?2, 0, '')",
+                rusqlite::params![publisher_bucket, now_ms + 30_000],
+            )
+            .unwrap();
+        }
+
+        unsafe {
+            std::env::set_var("SCITADEL_WORKSPACE", ws_guard.path());
+            std::env::set_var("SCITADEL_DB", &db_path);
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(90),
+            super::acquire_browser_with_waiter(
+                "p-e2e-b",
+                &article_url,
+                /*json*/ false,
+                test_waiter(),
+            ),
+        )
+        .await
+        .expect("acquire_browser_with_waiter timed out");
+        unsafe {
+            std::env::remove_var("SCITADEL_WORKSPACE");
+            std::env::remove_var("SCITADEL_DB");
+        }
+        set_handle_api_base_for_tests(None);
+
+        let err = result
+            .expect_err("a second publisher acquire within 30 s must be refused by Session pacing");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("wait")
+                || msg.contains("pac")
+                || msg.contains("too long")
+                || msg.contains("session"),
+            "the Err must name the pacer refusal shape, got: {err}"
+        );
+
+        // And nothing new may have been filed.
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.conn().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM artefacts WHERE paper_id = 'p-e2e-b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "no artefact may be filed on a refused save");
+
+        let _ = std::fs::remove_dir_all(&profile);
     }
 }
 

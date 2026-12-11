@@ -95,19 +95,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     publisher-origin fetch to `/sw-controlled` that only runs on a
     `controllerchange` with the controller set) **before** the SW's
     own fetches to `http://evil.example` are asserted denied; (4) a
-    WebSocket to a hostname not in `host_map` is caught by the
-    layer-1 `MAP * ~NOTFOUND` wall and never reaches the evil server
-    — the fixture's WS counter proves it, and the control (5) with
-    `test_only_disable_protections` goes through the **same real
-    Chrome** without either protection layer and the same escape
-    vectors (HTTP + WS) do reach evil; (6) Chrome's child PID is
-    read through a new `last_chrome_pid()` accessor after a forced
-    error path (`test_only_force_error_after_launch`) and probed
-    with `kill(pid, 0)` to confirm `BrowserGuard::drop` killed the
-    child; (7) a `www.publisher.example` subdomain article loads and
-    saves end-to-end, pinning the MAP+EXCLUDE resolver-rules
-    semantics the pure-Rust unit test
-    `chrome_args_contains_pipe_and_resolver_rules` describes.
+    WebSocket to `evil.localtest.me:<port>` resolved through **real
+    DNS** (localtest.me is a public name whose A/AAAA answers are
+    the loopback addresses) is caught by the layer-1
+    `MAP * ~NOTFOUND` wall in the protected arm and reaches the
+    fixture evil server in the control arm — both arms share one
+    fixture bound dual-stack on `[::]:0`, and both arms share one
+    `host_map` and one allowlist, so only the protection flag
+    differs between them
+    (`ws_wall_with_real_dns_is_discriminating_protected_vs_control`);
+    the other protected arm's control (5) with
+    `test_only_disable_protections` still goes through the **same
+    real Chrome** without either protection layer and the HTTP
+    escape vectors reach evil; (6) Chrome's child PID is read
+    through a new `last_chrome_pid()` accessor after a forced error
+    path (`test_only_force_error_after_launch`) and probed with
+    `kill(pid, 0)` to confirm `BrowserGuard::drop` killed the
+    child (`chrome_child_is_dead_after_save_opened_error`); (7) a
+    `www.foo.localtest.me:<port>` subdomain article loads and
+    saves end-to-end through the **real** EXCLUDE *.host wildcard
+    (publisher allowlisted as `foo.localtest.me`, `host_map`
+    empty, article served by a dual-stack fixture bound on
+    `[::]:0`) in
+    `www_subdomain_via_real_dns_loads_through_exclude_wildcard`,
+    and the negative
+    (`www_subdomain_rejected_when_publisher_is_not_allowlisted`)
+    pins the inverse: without the allowlist entry no EXCLUDE
+    *.host segment is emitted and the publisher is never reached.
+    (The older `www.publisher.example` mapped-host test is kept
+    for coverage but is no longer load-bearing, because the MAP
+    rule won over EXCLUDE in that shape.)
+  - **CLI end-to-end coverage.**
+    `crates/scitadel-cli/src/commands.rs` grows
+    `acquire_browser_with_waiter`, the testable body of
+    `scitadel acquire-browser` (the top-level CLI entry wraps a
+    stdin-line HumanWaiter around it). Two new real-Chrome
+    integration tests drive it against dual-stack fixture servers
+    for the article, CDN and DOI Handle API (the Handle API base
+    is swapped in via the test-hooks-only
+    `set_handle_api_base_for_tests`):
+    `cli_acquire_browser_saves_fulltext_pdf_with_adr_columns`
+    asserts the `artefacts` row ends up with
+    `access_basis='subscription_read'`, `auth_context='session:acs'`
+    (the fixture DOI `10.1021/jacs.fixture` classifies as ACS),
+    `route='browser_session'`, `kind='fulltext_pdf'`;
+    `cli_second_acquire_within_30s_is_refused_by_session_pacing`
+    pre-seeds a Session/Work grant on the publisher bucket plus a
+    `pacer_buckets.next_allowed_ms` 30 s into the future and
+    confirms the next `acquire-browser` returns Err with a pacer
+    refusal message (no artefact filed). The pre-seed approach
+    also carries three pacer-ledger tests —
+    `per_publisher_cap_50_refuses_the_51st_on_preseeded_ledger`,
+    `session_total_cap_150_refuses_the_151st_across_publishers`,
+    and
+    `doi_org_handle_lookups_do_not_count_against_tier4_caps` —
+    so the ≤50/≤150 caps ship as asserted boundaries rather than
+    policy-table hopes.
+  - **PDF-403 retry within the same Work permit.** When the PDF
+    URL responds with a 4xx or HTML-where-a-PDF-was-expected and
+    the human has not exhausted the challenge retry budget, the
+    save flow now re-prompts the HumanWaiter and refetches the
+    PDF URL within the same pacer grant — the same pattern the
+    page-level challenge loop uses. Pinned by
+    `pdf_403_retries_within_the_same_work_permit_and_saves`: the
+    fixture serves 403 HTML until the retry HumanWaiter flips a
+    shared flag, then serves the PDF; the test asserts the CDN
+    saw ≥2 `/paper.pdf` requests and the HumanWaiter was called
+    ≥2 times, and that a `fulltext_pdf` artefact lands.
+  - **Graceful Chrome shutdown.** The CDP transport gains a typed
+    `Browser.close` wrapper (`ALLOWED_METHODS` extended; still no
+    `Network.getCookies` / `Storage.getCookies` / their builder
+    types on the allowlist) and an async
+    `close_gracefully()` that sends `Browser.close` with a short
+    timeout, waits briefly for Chrome's exit path to flush, then
+    falls back to `SIGKILL` via `Cdp::kill`. Every happy / early-
+    exit path in `save_opened` now calls `close_gracefully` so
+    the profile's cookie DB is written on shutdown instead of
+    being killed mid-flush; the Drop fallback in `BrowserGuard`
+    still runs `kill()`, so the Chrome-gone-after-error
+    invariant is unchanged
+    (`chrome_child_is_dead_after_save_opened_error` still passes).
+  - **Workspace clippy ban extended.** `clippy.toml` now also
+    refuses `chromiumoxide_cdp::cdp::browser_protocol::{network,
+    storage}::GetCookiesParamsBuilder` — both are reachable public
+    types in `chromiumoxide_cdp` 0.9.1 and are the "other
+    constructor shape" for the already-banned
+    `GetCookiesParams` structs. The clippy run passes with no
+    `missing-reachable-type` warning, and the existing
+    `_COOKIE_COMMANDS_STILL_LIVE_WHERE_CLIPPY_BANS_THEM`
+    compile-time anchor is extended to the two builder paths so a
+    future `chromiumoxide_cdp` rename fails the build with a
+    clear message instead of silently letting a cookie read
+    through.
 
 - **OpenAlex title-aware search + DOI → metadata lookup**
   ([#210](https://github.com/vig-os/scitadel/issues/210)). Two additions
