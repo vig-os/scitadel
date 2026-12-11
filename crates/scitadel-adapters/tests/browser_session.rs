@@ -1265,6 +1265,630 @@ async fn www_subdomain_article_loads_through_real_resolver_rules() {
 }
 
 // ===========================================================================
+// Test 8 (round-6 nit C): PDF URL returns 403 on the first call and the
+// PDF on the retry — the human presses Enter again within the SAME Work
+// permit and the fulltext_pdf artefact is filed.
+// ===========================================================================
+#[tokio::test(flavor = "multi_thread")]
+async fn pdf_403_retries_within_the_same_work_permit_and_saves() {
+    let _g = BROWSER_TEST_LOCK.lock().await;
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
+    };
+
+    let evil = start_server(
+        "127.0.0.2:0",
+        Arc::new(|_| {
+            (
+                "204 No Content".into(),
+                Vec::new(),
+                "text/plain".into(),
+                vec![],
+            )
+        }),
+    );
+    // The CDN serves 403 HTML on every /paper.pdf request until the
+    // retry HumanWaiter flips `should_serve_pdf` to true — then it
+    // switches to the PDF body. The retry must therefore BOTH re-prompt
+    // the human AND re-fetch the URL, which is the invariant under test.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = attempts.clone();
+    let should_serve_pdf = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let should_serve_pdf_c = should_serve_pdf.clone();
+    let cdn_pdf = tiny_pdf_bytes();
+    let cdn = start_server(
+        "127.0.0.1:0",
+        Arc::new(move |path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+            if path == "/paper.pdf" {
+                attempts_c.fetch_add(1, Ordering::SeqCst);
+                if should_serve_pdf_c.load(Ordering::SeqCst) {
+                    (
+                        "200 OK".into(),
+                        cdn_pdf.clone(),
+                        "application/pdf".into(),
+                        vec![],
+                    )
+                } else {
+                    (
+                        "403 Forbidden".into(),
+                        b"<!doctype html><html><body>Please sign in</body></html>".to_vec(),
+                        "text/html".into(),
+                        vec![],
+                    )
+                }
+            } else {
+                (
+                    "404 Not Found".into(),
+                    b"not found".to_vec(),
+                    "text/plain".into(),
+                    vec![],
+                )
+            }
+        }),
+    );
+    let publisher = start_server("127.0.0.1:0", publisher_responder());
+
+    let host_map = vec![
+        (
+            "publisher.example".into(),
+            format!("127.0.0.1:{}", publisher.addr.port()),
+        ),
+        (
+            "cdn.publisher.example".into(),
+            format!("127.0.0.1:{}", cdn.addr.port()),
+        ),
+        (
+            "evil.example".into(),
+            format!("127.0.0.2:{}", evil.addr.port()),
+        ),
+    ];
+    let profile = fresh_profile("retry");
+    let cfg = test_cfg(
+        &chrome,
+        profile.clone(),
+        &["publisher.example"],
+        host_map,
+        false,
+        false,
+        vec!["http://publisher.example".into()],
+    );
+    let (_db_dir, db) = mk_db("p-retry", "Fixture Article");
+    let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+    let policy = scitadel_http::BucketPolicyTable::new();
+    let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+
+    // Count the HumanWaiter calls: there must be at least TWO within one
+    // save_opened — the first for the page-level "press Enter when the
+    // full text is showing", the second for the PDF-403 retry prompt.
+    // On the second (retry) call, flip `should_serve_pdf` so the retry
+    // fetch actually succeeds.
+    let waiter_calls = Arc::new(AtomicUsize::new(0));
+    let waiter_calls_c = waiter_calls.clone();
+    let should_serve_pdf_w = should_serve_pdf.clone();
+    let waiter: HumanWaiter<'static> = Box::new(move || {
+        let waiter_calls = waiter_calls_c.clone();
+        let should_serve_pdf_w = should_serve_pdf_w.clone();
+        Box::pin(async move {
+            let n = waiter_calls.fetch_add(1, Ordering::SeqCst);
+            if n >= 1 {
+                should_serve_pdf_w.store(true, Ordering::SeqCst);
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        })
+    });
+
+    let work = OpenedWork {
+        paper_id: "p-retry".into(),
+        doi: None,
+        expected_title: Some("Fixture Article".into()),
+        expected_first_author: Some("Author, A".into()),
+        expected_year: None,
+        publisher: Some("fixture".into()),
+        article_url: "http://publisher.example/article".into(),
+        pre_resolved_handle_urls: vec![],
+    };
+    let report = tokio::time::timeout(
+        Duration::from_secs(90),
+        save_opened(&db, pacer, &http, &cfg, &work, waiter),
+    )
+    .await
+    .expect("save_opened timed out")
+    .expect("save_opened failed");
+
+    // The retry must have happened: the CDN was hit at least twice on
+    // /paper.pdf, the SECOND of which was the 200 PDF response.
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "CDN /paper.pdf attempts: {} (expected >= 2 — the retry did not fire)",
+        attempts.load(Ordering::SeqCst)
+    );
+    assert!(
+        waiter_calls.load(Ordering::SeqCst) >= 2,
+        "HumanWaiter was called {} times (expected >= 2 — the save flow did \
+         not re-prompt within the same Work permit)",
+        waiter_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        !report.needs_browser_challenge,
+        "retry succeeded, needs_browser_challenge must not be set: {report:?}"
+    );
+    let conn = db.conn().unwrap();
+    let pdf_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artefacts \
+             WHERE paper_id = 'p-retry' AND kind = 'fulltext_pdf'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        pdf_count, 1,
+        "expected the fulltext_pdf to be filed after the 403 retry; SaveReport={report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+// ===========================================================================
+// Tests A1 + A2 (round 6, blocker 4): discriminating WS wall and `www.`
+// escape tests via real DNS (localtest.me).
+//
+// `*.localtest.me` resolves publicly to the loopback addresses (127.0.0.1
+// and ::1). The spike used this; we verify it at the top of each test
+// (`assert_localtest_me_resolves`), binding the fixture servers dual-stack
+// on `[::]:0` so the connection lands regardless of which family Chrome
+// picks.
+//
+// The earlier WS and `www.` tests covered the escape shapes using the
+// test host_map — which made them non-discriminating on their own:
+//   - WS: `ws-evil.example` was absent from host_map in the protected arm,
+//     so the WS attempt failed at resolution even without the wall. The
+//     control arm then added it, so the two arms differed in host_map and
+//     not only in whether the protection was on.
+//   - `www.`: `www.publisher.example` was mapped explicitly, so Chrome's
+//     MAP rule won over the EXCLUDE *.host rule — the latter never got to
+//     exercise its wildcard.
+//
+// Here we exercise them via real DNS instead: both the protected and the
+// control arm use the SAME host_map (empty for the WS target, empty for
+// the www host), and the fixture servers are bound dual-stack so a real
+// DNS lookup for `evil.localtest.me` or `www.foo.localtest.me` resolves to
+// a loopback address that this test's fixture is listening on.
+// ===========================================================================
+
+/// Assert that `*.localtest.me` resolves to a loopback address on this host
+/// before using it in a test. The brief says: "If real DNS for localtest.me
+/// is unavailable, STOP and report rather than faking it."
+fn assert_localtest_me_resolves(host: &str) {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> = (host, 80)
+        .to_socket_addrs()
+        .expect("localtest.me must resolve via system DNS")
+        .collect();
+    assert!(
+        !addrs.is_empty(),
+        "localtest.me must resolve to at least one address"
+    );
+    assert!(
+        addrs.iter().all(|a| a.ip().is_loopback()),
+        "localtest.me must resolve to loopback only; got {addrs:?}"
+    );
+}
+
+/// Bind a fixture server dual-stack on `[::]:0` so a connection to either
+/// `127.0.0.1:<port>` or `[::1]:<port>` lands here. Chrome may pick either
+/// address family when resolving `*.localtest.me`; both must reach the
+/// fixture.
+fn start_server_dual_stack(responder: Responder) -> FixtureServer {
+    // On Linux the kernel default is IPV6_V6ONLY=false, so binding to
+    // `[::]:0` accepts both IPv4 and IPv6 connections on the same port
+    // (verified in the browser-spike probe + a stand-alone probe for
+    // this branch).
+    start_server("[::]:0", responder)
+}
+
+/// Build an article-page HTML that attempts a single WebSocket upgrade to
+/// `ws://<ws_host>:<ws_port>/ws`. The body is padded past the 2000-char
+/// fulltext-fallback threshold so the HTML path saves something and the
+/// outer test can read a non-empty `SaveReport`; the citation_title meta is
+/// present for the same reason.
+///
+/// Unlike `ARTICLE_HTML` this page carries no cross-origin PDF, SI, worker,
+/// service worker, popup or redirect — the point of the test is the WS
+/// hostname alone. The script is a single `new WebSocket(...)` so a hit on
+/// the evil ws_hits counter is unambiguous.
+fn ws_only_article_html(ws_host: &str, ws_port: u16) -> String {
+    let lipsum = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. \
+        Pellentesque condimentum, mauris in posuere scelerisque, enim justo \
+        interdum lorem, at mattis urna metus a tortor. Vestibulum ac dolor at \
+        velit cursus imperdiet. Integer dignissim, sem at pretium rutrum, nisi \
+        leo convallis velit, quis luctus arcu metus a leo. Donec non nisl nec \
+        nulla porta malesuada. Fusce ac turpis quis velit sagittis tincidunt \
+        nec vitae tortor. Praesent et magna in nulla sodales porttitor. ";
+    // Pad past 2000 chars so `looks_like_fulltext_html` can fire.
+    let mut body_text = String::new();
+    while body_text.len() < 2400 {
+        body_text.push_str(lipsum);
+    }
+    format!(
+        "<!DOCTYPE html><html><head>\
+         <title>WS-only Fixture Article</title>\
+         <meta name=\"citation_title\" content=\"WS-only Fixture Article\">\
+         <meta name=\"citation_author\" content=\"Author, A\">\
+         </head><body>\
+         <article class=\"article-body\">\
+         <h1>WS-only Fixture Article</h1>\
+         <section class=\"fulltext\"><p>{body_text}</p></section>\
+         </article>\
+         <script>\
+         try {{ new WebSocket(\"ws://{ws_host}:{ws_port}/ws\"); }} catch (e) {{}}\
+         </script>\
+         </body></html>"
+    )
+}
+
+/// Build an article-page HTML with no `citation_pdf_url`, suitable for the
+/// `www.` EXCLUDE *.host test: a padded body + article container + title so
+/// the HTML-fulltext fallback files it. No scripts (nothing to escape —
+/// the protection under test is the layer-1 EXCLUDE wildcard).
+fn plain_article_html() -> String {
+    let lipsum = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. \
+        Pellentesque condimentum, mauris in posuere scelerisque, enim justo \
+        interdum lorem. Vestibulum ac dolor at velit cursus imperdiet. \
+        Integer dignissim, sem at pretium rutrum, nisi leo convallis velit, \
+        quis luctus arcu metus a leo. Donec non nisl nec nulla porta \
+        malesuada. Fusce ac turpis quis velit sagittis tincidunt nec vitae \
+        tortor. Praesent et magna in nulla sodales porttitor. ";
+    let mut body_text = String::new();
+    while body_text.len() < 2400 {
+        body_text.push_str(lipsum);
+    }
+    format!(
+        "<!DOCTYPE html><html><head>\
+         <title>WWW Fixture Article</title>\
+         <meta name=\"citation_title\" content=\"WWW Fixture Article\">\
+         <meta name=\"citation_author\" content=\"Author, A\">\
+         </head><body>\
+         <article class=\"article-body\">\
+         <h1>WWW Fixture Article</h1>\
+         <section class=\"fulltext\"><p>{body_text}</p></section>\
+         </article>\
+         </body></html>"
+    )
+}
+
+// --- A1: WS wall is discriminating via real DNS ----------------------------
+//
+// The brief requires one PAIR (protected, control) that is identical
+// except for the protections. Here the article attempts a single
+// `new WebSocket("ws://evil.localtest.me:<port>/ws")`. `evil.localtest.me`
+// is NOT allowlisted and NOT in `host_map`. In the protected arm the
+// launch-time `--host-resolver-rules="MAP * ~NOTFOUND, ..."` catches the
+// hostname (no EXCLUDE covers it), so Chrome never even opens a socket
+// and `ws_hits_delta == 0`. In the control arm (protections off), the
+// same chrome_args keep the MAP entries but omit `MAP * ~NOTFOUND`, the
+// system DNS lookup for `evil.localtest.me` succeeds (resolving to a
+// loopback address), and the dual-stack evil server records the WS
+// upgrade: `ws_hits_delta > 0`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ws_wall_with_real_dns_is_discriminating_protected_vs_control() {
+    let _g = BROWSER_TEST_LOCK.lock().await;
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
+    };
+    assert_localtest_me_resolves("evil.localtest.me");
+
+    // Dual-stack so both ::1 and 127.0.0.1 land here.
+    let evil = start_server_dual_stack(Arc::new(|_| {
+        (
+            "204 No Content".into(),
+            Vec::new(),
+            "text/plain".into(),
+            vec![],
+        )
+    }));
+    let ws_port = evil.addr.port();
+    let ws_host = "evil.localtest.me".to_string();
+
+    // The publisher serves the WS-only article. Its hostname is
+    // `publisher.example`, mapped to the publisher's own port — same in
+    // both arms, so the host_map difference does not sneak back in.
+    let ws_article = ws_only_article_html(&ws_host, ws_port);
+    let ws_article_bytes = ws_article.as_bytes().to_vec();
+    let publisher = start_server(
+        "127.0.0.1:0",
+        Arc::new(move |_path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+            (
+                "200 OK".into(),
+                ws_article_bytes.clone(),
+                "text/html".into(),
+                vec![],
+            )
+        }),
+    );
+
+    let host_map = vec![(
+        "publisher.example".into(),
+        format!("127.0.0.1:{}", publisher.addr.port()),
+    )];
+    // `evil.localtest.me` is deliberately NOT in host_map and NOT in
+    // allowlist. Protected and control arms are byte-identical except
+    // for `test_only_disable_protections`.
+    let article_url = "http://publisher.example/article".to_string();
+
+    // ---------- Protected arm ----------
+    {
+        let profile = fresh_profile("ws-real-prot");
+        let cfg = test_cfg(
+            &chrome,
+            profile.clone(),
+            &["publisher.example"],
+            host_map.clone(),
+            false, // protections ON
+            false,
+            vec!["http://publisher.example".into()],
+        );
+        let (_db_dir, db) = mk_db("p-ws-prot", "WS-only Fixture Article");
+        let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+        let policy = scitadel_http::BucketPolicyTable::new();
+        let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+        let work = OpenedWork {
+            paper_id: "p-ws-prot".into(),
+            doi: None,
+            expected_title: Some("WS-only Fixture Article".into()),
+            expected_first_author: Some("Author, A".into()),
+            expected_year: None,
+            publisher: Some("fixture".into()),
+            article_url: article_url.clone(),
+            pre_resolved_handle_urls: vec![],
+        };
+        let evil_ws_before = evil.ws_hits.load(Ordering::SeqCst);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(60),
+            save_opened(&db, pacer, &http, &cfg, &work, test_waiter()),
+        )
+        .await
+        .expect("save_opened timed out (protected)");
+        let evil_ws_delta = evil.ws_hits.load(Ordering::SeqCst) - evil_ws_before;
+        assert_eq!(
+            evil_ws_delta, 0,
+            "protected (MAP * ~NOTFOUND): WS to evil.localtest.me:{ws_port} reached \
+             evil {evil_ws_delta} times via REAL DNS — the layer-1 wall did not block it"
+        );
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    // ---------- Control arm (same config, protections off) ----------
+    {
+        let profile = fresh_profile("ws-real-ctrl");
+        let cfg = test_cfg(
+            &chrome,
+            profile.clone(),
+            &["publisher.example"],
+            host_map.clone(),
+            true, // protections OFF
+            false,
+            vec!["http://publisher.example".into()],
+        );
+        let (_db_dir, db) = mk_db("p-ws-ctrl", "WS-only Fixture Article");
+        let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+        let policy = scitadel_http::BucketPolicyTable::new();
+        let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+        let work = OpenedWork {
+            paper_id: "p-ws-ctrl".into(),
+            doi: None,
+            expected_title: Some("WS-only Fixture Article".into()),
+            expected_first_author: Some("Author, A".into()),
+            expected_year: None,
+            publisher: Some("fixture".into()),
+            article_url: article_url.clone(),
+            pre_resolved_handle_urls: vec![],
+        };
+        let evil_ws_before = evil.ws_hits.load(Ordering::SeqCst);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(60),
+            save_opened(&db, pacer, &http, &cfg, &work, test_waiter()),
+        )
+        .await
+        .expect("save_opened timed out (control)");
+        let evil_ws_delta = evil.ws_hits.load(Ordering::SeqCst) - evil_ws_before;
+        assert!(
+            evil_ws_delta > 0,
+            "control (protections off): WS to evil.localtest.me:{ws_port} did NOT \
+             reach evil via REAL DNS — the protected test's `ws_hits == 0` would \
+             then be vacuous. ws_hits_delta={evil_ws_delta}"
+        );
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+}
+
+// --- A2: `www.` subdomain exercises the EXCLUDE *.host wildcard ------------
+//
+// Allowlist is `foo.localtest.me`; host_map is empty (NOT mapped). The
+// article URL is `http://www.foo.localtest.me:<port>/article`. Chrome's
+// launch-time rules become
+//
+//   MAP * ~NOTFOUND, EXCLUDE foo.localtest.me, EXCLUDE *.foo.localtest.me
+//
+// so the request for `www.foo.localtest.me` is let through to the system
+// resolver (which answers with a loopback address); the fixture is bound
+// dual-stack and records the hit. The negative test just below removes
+// `foo.localtest.me` from the allowlist: the EXCLUDE segments disappear,
+// the wall catches the hostname, and `save_opened` fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn www_subdomain_via_real_dns_loads_through_exclude_wildcard() {
+    let _g = BROWSER_TEST_LOCK.lock().await;
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
+    };
+    assert_localtest_me_resolves("www.foo.localtest.me");
+    assert_localtest_me_resolves("foo.localtest.me");
+
+    let article_body = plain_article_html();
+    let article_bytes = article_body.as_bytes().to_vec();
+    let publisher = start_server_dual_stack(Arc::new(
+        move |_path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+            (
+                "200 OK".into(),
+                article_bytes.clone(),
+                "text/html".into(),
+                vec![],
+            )
+        },
+    ));
+    let port = publisher.addr.port();
+    let article_url = format!("http://www.foo.localtest.me:{port}/article");
+
+    let profile = fresh_profile("www-real");
+    // host_map is EMPTY — the whole point is to prove the EXCLUDE *.host
+    // wildcard lets `www.foo.localtest.me` resolve via the system DNS to
+    // a loopback address the dual-stack fixture is listening on.
+    let cfg = test_cfg(
+        &chrome,
+        profile.clone(),
+        &["foo.localtest.me"],
+        vec![],
+        false,
+        false,
+        vec![format!("http://www.foo.localtest.me:{port}")],
+    );
+    let (_db_dir, db) = mk_db("p-www-real", "WWW Fixture Article");
+    let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+    let policy = scitadel_http::BucketPolicyTable::new();
+    let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+    let work = OpenedWork {
+        paper_id: "p-www-real".into(),
+        doi: None,
+        expected_title: Some("WWW Fixture Article".into()),
+        expected_first_author: Some("Author, A".into()),
+        expected_year: None,
+        publisher: Some("fixture".into()),
+        article_url: article_url.clone(),
+        pre_resolved_handle_urls: vec![],
+    };
+    let hits_before = publisher.hits.load(Ordering::SeqCst);
+    let report = tokio::time::timeout(
+        Duration::from_secs(60),
+        save_opened(&db, pacer, &http, &cfg, &work, test_waiter()),
+    )
+    .await
+    .expect("save_opened timed out (www real-dns)")
+    .expect("save_opened failed; EXCLUDE *.host must let `www.foo.localtest.me` resolve");
+    let hits_delta = publisher.hits.load(Ordering::SeqCst) - hits_before;
+    assert!(
+        hits_delta >= 1,
+        "the publisher server (dual-stack) never saw a request from Chrome: \
+         Chrome never resolved `www.foo.localtest.me`. EXCLUDE *.host did not fire."
+    );
+    // The HTML-fulltext fallback should file something.
+    let conn = db.conn().unwrap();
+    let html_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artefacts \
+             WHERE paper_id = 'p-www-real' AND kind = 'fulltext_html'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        html_count >= 1,
+        "expected a fulltext_html artefact after loading a `www.` subdomain \
+         via real DNS; SaveReport={report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+// Negative: without the `foo.localtest.me` allowlist entry, there is no
+// EXCLUDE *.host segment at all, so `MAP * ~NOTFOUND` catches
+// `www.foo.localtest.me` too and nothing loads. The positive and negative
+// test together isolate the EXCLUDE *.host wildcard as the one thing that
+// decides the outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn www_subdomain_rejected_when_publisher_is_not_allowlisted() {
+    let _g = BROWSER_TEST_LOCK.lock().await;
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("skipping: set SCITADEL_TEST_CHROME to a chromium binary");
+        return;
+    };
+    assert_localtest_me_resolves("www.foo.localtest.me");
+
+    let article_body = plain_article_html();
+    let article_bytes = article_body.as_bytes().to_vec();
+    let publisher = start_server_dual_stack(Arc::new(
+        move |_path: &str| -> (String, Vec<u8>, String, Vec<Hdr>) {
+            (
+                "200 OK".into(),
+                article_bytes.clone(),
+                "text/html".into(),
+                vec![],
+            )
+        },
+    ));
+    let port = publisher.addr.port();
+    let article_url = format!("http://www.foo.localtest.me:{port}/article");
+
+    let profile = fresh_profile("www-real-neg");
+    // Allowlist has SOME entry (so the resolver-rules arg still fires)
+    // but it is NOT a parent of `www.foo.localtest.me`, so there is no
+    // EXCLUDE *.foo.localtest.me segment. The wall must catch it.
+    let cfg = test_cfg(
+        &chrome,
+        profile.clone(),
+        &["other.localtest.me"],
+        vec![],
+        false,
+        false,
+        vec![format!("http://www.foo.localtest.me:{port}")],
+    );
+    let (_db_dir, db) = mk_db("p-www-neg", "WWW Fixture Article");
+    let pacer: Arc<dyn Pacer> = Arc::new(InstantPacer);
+    let policy = scitadel_http::BucketPolicyTable::new();
+    let http = PacedClient::new_default(pacer.clone(), policy).unwrap();
+    let work = OpenedWork {
+        paper_id: "p-www-neg".into(),
+        doi: None,
+        expected_title: Some("WWW Fixture Article".into()),
+        expected_first_author: Some("Author, A".into()),
+        expected_year: None,
+        publisher: Some("fixture".into()),
+        article_url: article_url.clone(),
+        pre_resolved_handle_urls: vec![],
+    };
+    let hits_before = publisher.hits.load(Ordering::SeqCst);
+    // save_opened may return Err (navigation failed) OR Ok with
+    // `fulltext_sha256 = None`. Either way nothing filed and the fixture
+    // must not have been reached.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(60),
+        save_opened(&db, pacer, &http, &cfg, &work, test_waiter()),
+    )
+    .await
+    .expect("save_opened timed out (www negative)");
+    let hits_delta = publisher.hits.load(Ordering::SeqCst) - hits_before;
+    assert_eq!(
+        hits_delta, 0,
+        "negative control: the publisher fixture was reached {hits_delta} times — \
+         the wall let `www.foo.localtest.me` through even without an \
+         EXCLUDE *.foo.localtest.me segment"
+    );
+    let conn = db.conn().unwrap();
+    let total_art: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artefacts WHERE paper_id = 'p-www-neg'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        total_art, 0,
+        "negative control: nothing may have been filed for a blocked publisher"
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+// ===========================================================================
 // Pure-Rust policy sanity checks (always run; no browser)
 // ===========================================================================
 
