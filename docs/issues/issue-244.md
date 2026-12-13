@@ -2,7 +2,7 @@
 type: issue
 state: open
 created: 2026-09-29T12:26:32Z
-updated: 2026-12-11T13:24:56Z
+updated: 2026-12-12T23:38:51Z
 author: renovate[bot]
 author_url: https://github.com/renovate[bot]
 url: https://github.com/vig-os/scitadel/issues/244
@@ -13,7 +13,7 @@ milestone: none
 projects: none
 parent: none
 children: none
-synced: 2026-12-11T17:20:00.245Z
+synced: 2026-12-13T15:12:43.605Z
 ---
 
 # [Issue 244]: [Dependency Dashboard](https://github.com/vig-os/scitadel/issues/244)
@@ -37,7 +37,7 @@ The following updates are awaiting their schedule. To get an update now, click o
  - [ ] <!-- unschedule-branch=renovate/proptest-1.x-lockfile -->chore(deps): update rust crate proptest to v1.12.0
  - [ ] <!-- unschedule-branch=renovate/rmcp-3.x-lockfile -->chore(deps): update rust crate rmcp to v3.13.0
  - [ ] <!-- unschedule-branch=renovate/tempfile-3.x-lockfile -->chore(deps): update rust crate tempfile to v3.27.0
- - [ ] <!-- unschedule-branch=renovate/tokio-1.x-lockfile -->chore(deps): update rust crate tokio to v1.54.1
+ - [ ] <!-- unschedule-branch=renovate/tokio-1.x-lockfile -->chore(deps): update rust crate tokio to v1.54.2
  - [ ] <!-- unschedule-branch=renovate/uuid-1.x-lockfile -->chore(deps): update rust crate uuid to v1.29.3
  - [ ] <!-- unschedule-branch=renovate/zeroize-1.x-lockfile -->chore(deps): update rust crate zeroize to v1.9.2
  - [ ] <!-- unschedule-branch=renovate/biblatex-0.x -->fix(deps): update rust crate biblatex to 0.12
@@ -85,7 +85,7 @@ The following updates have all been created. To force a retry/rebase of any, cli
  - `thiserror 2` → [Updates: `lock file @ 2.0.21`]
  - `anyhow 1` → [Updates: `lock file @ 1.0.105`]
  - `sha2 0.10` → [Updates: `0.11`]
- - `tokio 1` → [Updates: `lock file @ 1.54.1`]
+ - `tokio 1` → [Updates: `lock file @ 1.54.2`]
  - `async-trait 0.1` → [Updates: `lock file @ 0.1.92`]
  - `futures 0.3` → [Updates: `lock file @ 0.3.34`]
  - `reqwest 0.12` → [Updates: `0.13`]
