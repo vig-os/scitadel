@@ -215,11 +215,13 @@ const UNWRITTEN: &[(&str, &str, &str)] = &[
     // `table-wrap` elements equals the number of table artefacts" — is the
     // slice that produces those rows, so the column is #254's to fill.
     ("artefacts", "derived_from", "#254"),
-    // #258's tier-2 substrate: a TDM policy reference, the authentication
-    // context a tier-2 fetch ran under, and the retention deadline for material
-    // fetched that way. All three arrive with that slice.
+    // #258's tier-2 substrate: a TDM policy reference and the retention
+    // deadline for material fetched that way. `auth_context` was in this
+    // list until #256 landed the browser-session route (ADR-007 §5) and
+    // filled `session:<publisher>`; the field is now part of ArtefactWrite
+    // and DownloadWrite, so this check passes it as written. The remaining
+    // two still arrive with #258.
     ("artefacts", "tdm_policy_ref", "#258"),
-    ("artefacts", "auth_context", "#258"),
     ("artefacts", "retain_until", "#258"),
     // #258's substrate whole: no writer exists anywhere in the workspace, not
     // even for `publisher`, which #291's inventory recorded as written.

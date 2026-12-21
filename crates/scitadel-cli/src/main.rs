@@ -306,6 +306,34 @@ enum Commands {
         json: bool,
     },
 
+    /// Save what the human opened: ADR-007 §5 tier 4, one work.
+    ///
+    /// Behind the `browser-session` cargo feature. Launches scitadel's
+    /// dedicated Chrome profile over `--remote-debugging-pipe`, navigates
+    /// the tab to the article URL, lets the human finish any sign-in or bot
+    /// challenge, then saves the full text, SI, tables (as JSON) and figure
+    /// references from the opened page. The pacer applies, the post-fetch
+    /// identity check runs, the tab is closed. One human action per work.
+    ///
+    /// **Agents never reach this command** (ADR-007 §6): there is no MCP
+    /// verb, and the CLI gate on `browser-session` is a cargo feature flip
+    /// at build time, not a runtime toggle.
+    #[cfg(feature = "browser-session")]
+    #[command(name = "acquire-browser")]
+    AcquireBrowser {
+        /// Paper id (full id or unambiguous prefix) of the queued work.
+        #[arg(long)]
+        paper: String,
+        /// The article URL to navigate to. Must be on the configured
+        /// allowlist and must resolve (through the Handle API) to an
+        /// allowlisted origin.
+        #[arg(long)]
+        url: String,
+        /// Emit the save report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Reconcile manually dropped-in files against the database (ADR-007 §1)
     ///
     /// The one command that does this, by design: ADR-007 §1 says manual
@@ -787,6 +815,10 @@ async fn main() -> Result<()> {
                 json,
             )
             .await
+        }
+        #[cfg(feature = "browser-session")]
+        Commands::AcquireBrowser { paper, url, json } => {
+            commands::acquire_browser(&paper, &url, json).await
         }
         Commands::Scan {
             paper,

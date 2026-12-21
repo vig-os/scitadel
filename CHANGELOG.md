@@ -9,6 +9,185 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Tier-4 "save what I opened" browser-session route**
+  ([#256](https://github.com/vig-os/scitadel/issues/256)). ADR-007 §5
+  tier 4 is now wired end-to-end behind a `browser-session` cargo
+  feature (off by default): one human action per work, a dedicated
+  scitadel Chrome profile, and the output lands as `artefacts` with
+  `access_basis = 'subscription_read'` and `auth_context =
+  'session:<publisher>'`.
+  - **No agent entry point** (ADR-007 §6 agent boundary). The only
+    way in is `scitadel acquire-browser --paper <id> --url <url>`
+    from a build compiled with `--features browser-session`. There is
+    no MCP verb; agents cannot trigger browser fetching, choose the
+    URL, pick the browser, or change pacing.
+  - **One-click = one human action.** scitadel opens the queued
+    work's URL and waits on a `HumanSignal` (CLI: stdin "press
+    Enter"; test: a programmatic signal) before it saves. A
+    bot-challenge detector (Cloudflare "Just a moment…", 403 HTML
+    where a PDF was expected, `challenges.cloudflare.com` frames)
+    reports `needs_browser_challenge` and files nothing — never an
+    identity verdict computed from a login/challenge page.
+  - **Transport** (R1 ruling on the browser spike amendment). We
+    drive Chrome over `--remote-debugging-pipe` using scitadel's own
+    CDP transport typed with `chromiumoxide_cdp` /
+    `chromiumoxide_types` — not the `chromiumoxide` crate's
+    `Browser`/`Handler`, not a fork. fd 3/4 are set up with `pipe` +
+    `fcntl(FD_CLOEXEC)` + `pre_exec` `dup2` so the same code works
+    on Linux and macOS. No CDP port is ever opened. The transport
+    `send` is module-private: every call goes through a typed wrapper
+    (`fetch_enable`, `page_navigate`, `target_create_target`, …), and
+    a runtime method-name allowlist refuses anything outside the nine
+    commands S4 uses.
+  - **Allowlist, two layers** (R2 (c) ruling). Chrome starts with
+    `--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE <host>, EXCLUDE
+    *.<host>, ..."` (layer 1: nothing off-platform even resolves, and
+    the wildcard form covers every subdomain — Chrome's bare
+    `EXCLUDE host` matches the exact host only) and every attached
+    target gets `Fetch.enable` at the Request stage via
+    `Target.setAutoAttach { autoAttach, waitForDebuggerOnStart,
+    flatten }` plus a nested `setAutoAttach` recursion for popups,
+    iframes, workers and service workers (layer 2: per-request
+    origin check). Fail-closed: a Fetch.enable that fails for a
+    target closes that target instead of releasing it. Loopback,
+    RFC 1918, link-local and `.local` hosts deny unconditionally.
+    `extra_args` refuses `--proxy-*`, `--host-resolver-rules`,
+    `--remote-debugging-*`, `--user-data-dir`, `--enable-automation`,
+    and every `--unsafely-*`.
+  - **Cookies, headers, raw frames** (ADR-007 §6 cookie-header
+    safety). The typed `Fetch.requestPaused` event struct has no
+    `headers` field, and the transport scrubs incoming frames of any
+    `Cookie` header before the event enters the dispatch channel. A
+    workspace `clippy.toml` with `disallowed-types` entries refuses
+    the two cookie-read param types `chromiumoxide_cdp` 0.9.1 exposes
+    (`Network.getCookies`, `Storage.getCookies`); the transport's
+    runtime method-name allowlist refuses all three commands
+    (`Network.getCookies`, `Network.getAllCookies`,
+    `Storage.getCookies`) with a unit test.
+  - **Save the artefacts.** Full text — in-page
+    `fetch({credentials:'include'})` for same-origin PDFs; a
+    navigate-and-then-fetch for cross-origin PDFs (the ScienceDirect
+    shape, where the PDF is on a different host with no CORS) — and
+    an HTML-fulltext fallback (`kind = fulltext_html`) when there is
+    no PDF. SI, tables (extracted as JSON via a new
+    `scitadel_adapters::html_tables::extract_tables` with a proper
+    occupancy grid for `rowspan`/`colspan`, implicit-close `<td>`
+    handling, nested-table isolation, ragged rows, captions and
+    locator derivation, reusable by S5) and figure references
+    (`src` checked against the allowlist). Every captured body gets
+    a magic-byte check.
+  - **Pacer.** `PaceTier::Session` at ≥30 s + jitter per work,
+    with per-publisher cap ≤50 works / rolling 24 h and total cap
+    ≤150 works across every publisher, wired from the CLI through
+    the shared SQLite ledger (one ledger process-wide, ADR-007 §4).
+  - Acceptance tests at
+    `crates/scitadel-adapters/tests/browser_session.rs` (gated on
+    `SCITADEL_TEST_CHROME`) cover the full #256 brief against a real
+    Chrome: (1) a cross-origin PDF on a CDN subdomain that serves
+    **without `Access-Control-Allow-Origin`** is still saved — the
+    in-page same-origin fetch fails CORS, the navigate-and-fetch
+    fallback runs, and tables / figure refs / SI from the article
+    page are saved too; (2) a 403 HTML served in place of the PDF
+    sets `needs_browser_challenge` and files no fulltext artefact,
+    and a paywall landing page produces no `fulltext_html` row; (3)
+    the service worker is confirmed to actually control the page
+    (`navigator.serviceWorker.controller` non-null, observed by a
+    publisher-origin fetch to `/sw-controlled` that only runs on a
+    `controllerchange` with the controller set) **before** the SW's
+    own fetches to `http://evil.example` are asserted denied; (4) a
+    WebSocket to `evil.localtest.me:<port>` resolved through **real
+    DNS** (localtest.me is a public name whose A/AAAA answers are
+    the loopback addresses) is caught by the layer-1
+    `MAP * ~NOTFOUND` wall in the protected arm and reaches the
+    fixture evil server in the control arm — both arms share one
+    fixture bound dual-stack on `[::]:0`, and both arms share one
+    `host_map` and one allowlist, so only the protection flag
+    differs between them
+    (`ws_wall_with_real_dns_is_discriminating_protected_vs_control`);
+    the other protected arm's control (5) with
+    `test_only_disable_protections` still goes through the **same
+    real Chrome** without either protection layer and the HTTP
+    escape vectors reach evil; (6) Chrome's child PID is read
+    through a new `last_chrome_pid()` accessor after a forced error
+    path (`test_only_force_error_after_launch`) and probed with
+    `kill(pid, 0)` to confirm `BrowserGuard::drop` killed the
+    child (`chrome_child_is_dead_after_save_opened_error`); (7) a
+    `www.foo.localtest.me:<port>` subdomain article loads and
+    saves end-to-end through the **real** EXCLUDE *.host wildcard
+    (publisher allowlisted as `foo.localtest.me`, `host_map`
+    empty, article served by a dual-stack fixture bound on
+    `[::]:0`) in
+    `www_subdomain_via_real_dns_loads_through_exclude_wildcard`,
+    and the negative
+    (`www_subdomain_rejected_when_publisher_is_not_allowlisted`)
+    pins the inverse: without the allowlist entry no EXCLUDE
+    *.host segment is emitted and the publisher is never reached.
+    (The older `www.publisher.example` mapped-host test is kept
+    for coverage but is no longer load-bearing, because the MAP
+    rule won over EXCLUDE in that shape.)
+  - **CLI end-to-end coverage.**
+    `crates/scitadel-cli/src/commands.rs` grows
+    `acquire_browser_with_waiter`, the testable body of
+    `scitadel acquire-browser` (the top-level CLI entry wraps a
+    stdin-line HumanWaiter around it). Two new real-Chrome
+    integration tests drive it against dual-stack fixture servers
+    for the article, CDN and DOI Handle API (the Handle API base
+    is swapped in via the test-hooks-only
+    `set_handle_api_base_for_tests`):
+    `cli_acquire_browser_saves_fulltext_pdf_with_adr_columns`
+    asserts the `artefacts` row ends up with
+    `access_basis='subscription_read'`, `auth_context='session:acs'`
+    (the fixture DOI `10.1021/jacs.fixture` classifies as ACS),
+    `route='browser_session'`, `kind='fulltext_pdf'`;
+    `cli_second_acquire_within_30s_is_refused_by_session_pacing`
+    pre-seeds a Session/Work grant on the publisher bucket plus a
+    `pacer_buckets.next_allowed_ms` 30 s into the future and
+    confirms the next `acquire-browser` returns Err with a pacer
+    refusal message (no artefact filed). The pre-seed approach
+    also carries three pacer-ledger tests —
+    `per_publisher_cap_50_refuses_the_51st_on_preseeded_ledger`,
+    `session_total_cap_150_refuses_the_151st_across_publishers`,
+    and
+    `doi_org_handle_lookups_do_not_count_against_tier4_caps` —
+    so the ≤50/≤150 caps ship as asserted boundaries rather than
+    policy-table hopes.
+  - **PDF-403 retry within the same Work permit.** When the PDF
+    URL responds with a 4xx or HTML-where-a-PDF-was-expected and
+    the human has not exhausted the challenge retry budget, the
+    save flow now re-prompts the HumanWaiter and refetches the
+    PDF URL within the same pacer grant — the same pattern the
+    page-level challenge loop uses. Pinned by
+    `pdf_403_retries_within_the_same_work_permit_and_saves`: the
+    fixture serves 403 HTML until the retry HumanWaiter flips a
+    shared flag, then serves the PDF; the test asserts the CDN
+    saw ≥2 `/paper.pdf` requests and the HumanWaiter was called
+    ≥2 times, and that a `fulltext_pdf` artefact lands.
+  - **Graceful Chrome shutdown.** The CDP transport gains a typed
+    `Browser.close` wrapper (`ALLOWED_METHODS` extended; still no
+    `Network.getCookies` / `Storage.getCookies` / their builder
+    types on the allowlist) and an async
+    `close_gracefully()` that sends `Browser.close` with a short
+    timeout, waits briefly for Chrome's exit path to flush, then
+    falls back to `SIGKILL` via `Cdp::kill`. Every happy / early-
+    exit path in `save_opened` now calls `close_gracefully` so
+    the profile's cookie DB is written on shutdown instead of
+    being killed mid-flush; the Drop fallback in `BrowserGuard`
+    still runs `kill()`, so the Chrome-gone-after-error
+    invariant is unchanged
+    (`chrome_child_is_dead_after_save_opened_error` still passes).
+  - **Workspace clippy ban extended.** `clippy.toml` now also
+    refuses `chromiumoxide_cdp::cdp::browser_protocol::{network,
+    storage}::GetCookiesParamsBuilder` — both are reachable public
+    types in `chromiumoxide_cdp` 0.9.1 and are the "other
+    constructor shape" for the already-banned
+    `GetCookiesParams` structs. The clippy run passes with no
+    `missing-reachable-type` warning, and the existing
+    `_COOKIE_COMMANDS_STILL_LIVE_WHERE_CLIPPY_BANS_THEM`
+    compile-time anchor is extended to the two builder paths so a
+    future `chromiumoxide_cdp` rename fails the build with a
+    clear message instead of silently letting a cookie read
+    through.
+
 - **OpenAlex title-aware search + DOI → metadata lookup**
   ([#210](https://github.com/vig-os/scitadel/issues/210)). Two additions
   aimed at citation-verification workloads that were forced to leave
@@ -153,6 +332,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Tier-4 browser-session route — pre-release correctness pass**
+  ([#256](https://github.com/vig-os/scitadel/issues/256)). Changes to
+  the Added entry above that keep its claims true on the way to merge,
+  folded into one accurate note for #256:
+  - **Pacer wiring.** `build_tier4_pacer` applied the tier-4
+    `BucketPolicy` (30 s min interval + 50 cap) to every allowlisted
+    host, including `doi.org`. The DOI Handle lookup is a `PaceTier::
+    Meta` call on the `doi.org` bucket; a 30 s cursor on that bucket
+    turns the second Handle call in a single save into a
+    `WaitTooLong` on a 10 s ceiling, so `resolve_doi_target_host`
+    swallowed the error and `--url`/Handle refused silently. The
+    pacer now applies the tier-4 override **only to publisher
+    buckets** (the allowlist's publisher-adjacent hosts), and every
+    known metadata/API bucket in `BucketPolicyTable` keeps its own
+    fast policy. `pacer_does_not_apply_tier4_to_doi_org_meta_lookups`
+    and `session_total_cap_is_counted_only_against_session_grants`
+    pin the invariant.
+  - **`--url` / Handle check fails closed.** `resolve_doi_handle_
+    urls` returns `Err` when the Handle API answered with no `URL`
+    entries at all (the DOI did not resolve to a publisher URL) or
+    could not be reached; `verify_url_matches_doi_bucket_with` now
+    refuses the no-target case instead of returning `Ok(())`. The
+    DOI is resolved **once** per work at the CLI (for the `--url`
+    bucket comparison) and the result rides into `save_opened`
+    through `OpenedWork.pre_resolved_handle_urls` so the second
+    Handle call never happens.
+    `verify_url_matches_doi_bucket_refuses_when_no_target_resolved`
+    pins the fail-closed arm.
+  - **Table extractor memory is bounded.** `html_tables` previously
+    cloned each cell into every slot it spanned, which turned a
+    `rowspan=1000 colspan=1000` cell with 1 KB of text into ~1 GB.
+    The on-disk schema is now compact: `ExtractedTable.cells` holds
+    each declared cell once and `ExtractedTable.grid` is a 2D array
+    of indices into it. A new `MAX_TOTAL_TEXT_BYTES` (32 MiB) byte
+    budget bounds the total extracted text per run, independent of
+    the existing `MAX_TOTAL_CELLS` slot budget, so a single hostile
+    `<td>` cannot blow memory even at `colspan=1`. Pins:
+    `a_1000x1000_span_with_1kb_text_completes_with_bounded_memory`
+    (asserts JSON size / slot < 50 B — the duplicative shape ran
+    ~1 KB / slot), and `massive_oversized_text_does_not_balloon_memory`
+    (truncates a 100 MB `<td>` via the byte budget).
+  - **Test-only switches are feature-gated.** The three
+    `BrowserSessionConfig.test_only_*` fields and the
+    `last_denied_urls` / `last_chrome_pid` / `set_handle_api_base_
+    for_tests` accessors are now behind the
+    `browser-session-test-hooks` cargo feature, which is NOT a
+    dependency of `browser-session` and is never enabled by the CLI
+    crate. A production `scitadel acquire-browser` binary has the
+    fields non-existent at the type level, not merely unreachable
+    at runtime. `Cdp::launch` is also now `pub(crate)` so the raw
+    transport can only be opened through `save_opened`'s validated
+    launch path. `last_denied_urls()` redacts to origin+path (no
+    query strings) in the same accessor call.
 - **The `patentsview` source works again**
   ([#268](https://github.com/vig-os/scitadel/issues/268)). USPTO paused
   its PatentSearch API on 2026-03-20 and `search.patentsview.org` no

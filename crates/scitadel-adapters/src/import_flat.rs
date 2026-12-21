@@ -939,6 +939,7 @@ fn plan(
         license_content_version: None,
         license_start: None,
         license_source: None,
+        auth_context: None,
         imported_from: Some(candidate.path.to_string_lossy().into_owned()),
         retrieved_at: modified_at(&candidate.path).unwrap_or(now).to_rfc3339(),
         missing_on_disk: false,

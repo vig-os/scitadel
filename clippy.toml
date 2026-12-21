@@ -1,0 +1,50 @@
+# Workspace-wide clippy policy.
+#
+# ADR-007 §5 and the 2026-12-11 amendment on #255 ruled R1: scitadel's own
+# CDP transport over `--remote-debugging-pipe`, and the cookie-reading CDP
+# commands are **linted out** workspace-wide. There is no legitimate use of
+# `Network.getCookies` or `Storage.getCookies` in scitadel: the browser
+# session never asks for them (cookies stay in the browser), and the
+# ladder never touches CDP at all.
+#
+# `disallowed-types` catches a caller that imports the typed parameter
+# struct from `chromiumoxide_cdp`. The structural ban is the main defence
+# (the transport's `send()` is module-private, every public wrapper is
+# named for the exact command, and none of the cookie commands has one;
+# every send is also checked against a runtime method-name allowlist with
+# a unit test that `Network.getCookies`, `Network.getAllCookies` and
+# `Storage.getCookies` are refused) — this file is a second line of
+# defence that fails compilation if a cookie param type is ever imported.
+#
+# `chromiumoxide_cdp` 0.9.1 exposes `Network.getCookies` as
+# `network::GetCookiesParams` and `Storage.getCookies` as
+# `storage::GetCookiesParams`; **`Network.getAllCookies` is not emitted as
+# a `GetAllCookiesParams` type** in 0.9.1 (the earlier `*::GetAllCookiesParams`
+# entries were unreachable), so only the two reachable paths are banned
+# here. The runtime allowlist in `scitadel-adapters/src/browser_session/
+# cdp.rs` still refuses the method name `Network.getAllCookies` with a
+# unit test, so coverage of all three commands is preserved.
+disallowed-types = [
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::network::GetCookiesParams", reason = "ADR-007 §5 and #255 (R2 (c)): session cookies stay in the browser; no CDP command retrieves them." },
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::storage::GetCookiesParams", reason = "ADR-007 §5 and #255 (R2 (c)): session cookies stay in the browser; no CDP command retrieves them." },
+    # Round-6 nit C: in `chromiumoxide_cdp` 0.9.1 the `GetCookiesParams`
+    # structs are constructed through a `builder()` method that returns a
+    # separate `GetCookiesParamsBuilder` type — so a caller could hold the
+    # builder as an intermediate value under a different name even if they
+    # only produce a `GetCookiesParams` at the very end via `.build()`.
+    # The structural ban + the runtime method-name allowlist already
+    # refuse the send either way, but adding the builder type to this
+    # list is a second line of defence at import time. Verified reachable
+    # (both paths resolve against `chromiumoxide_cdp` 0.9.1's cdp.rs);
+    # this entry does not fire a `missing-reachable-type` clippy warning.
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::network::GetCookiesParamsBuilder", reason = "ADR-007 §5 and #255 (R2 (c)): the builder for `Network.getCookies` is just a second constructor shape for the banned type." },
+    { path = "chromiumoxide_cdp::cdp::browser_protocol::storage::GetCookiesParamsBuilder", reason = "ADR-007 §5 and #255 (R2 (c)): the builder for `Storage.getCookies` is just a second constructor shape for the banned type." },
+]
+
+# No disallowed-methods entries: `chromiumoxide_cdp` 0.9.1 exposes these
+# params via `::builder()` rather than `::new()`, so a method entry would
+# be unreachable (clippy warns about that). The type ban above covers every
+# way the param struct can be constructed (including via the builder,
+# whose return type is still the struct), and the transport-side runtime
+# allowlist in `scitadel-adapters/src/browser_session/cdp.rs` refuses
+# the method names at the single send point.

@@ -321,6 +321,14 @@ impl BucketPolicyTable {
         self.resolve(url).bucket
     }
 
+    /// Every host (as `route_key` normalised: lowercase, `www.` stripped)
+    /// that this table routes. Used by the browser-session feature (#256)
+    /// to derive its allowlist from the single source of truth, instead of
+    /// maintaining a duplicate list in the CLI.
+    pub fn hosts(&self) -> Vec<String> {
+        self.routes.keys().cloned().collect()
+    }
+
     /// The policy that applies to a bucket, falling back to the unknown-host
     /// defaults for a bucket no host routes to.
     pub fn policy_for(&self, bucket: &Bucket) -> BucketPolicy {

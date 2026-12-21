@@ -828,6 +828,7 @@ fn plan_one(
         license_content_version: None,
         license_start: None,
         license_source: None,
+        auth_context: None,
         imported_from: Some(candidate.path.to_string_lossy().into_owned()),
         retrieved_at: import_flat::modified_at(&candidate.path)
             .unwrap_or(now)
@@ -1222,6 +1223,7 @@ fn flag_vanished(db: &Database, paper_id: &str) -> Result<Vec<String>, ScanError
             license_content_version: None,
             license_start: None,
             license_source: None,
+            auth_context: None,
             imported_from: Some(imported_from.to_string()),
             retrieved_at: row.retrieved_at.clone(),
             missing_on_disk: true,
